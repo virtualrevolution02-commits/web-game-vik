@@ -257,6 +257,67 @@
             height: 100%;
             transform: scaleX(-1);
         }
+
+        /* Connection / Error Overlay */
+        #overlay {
+            position: fixed;
+            inset: 0;
+            background: rgba(13, 17, 23, 0.92);
+            backdrop-filter: blur(12px);
+            -webkit-backdrop-filter: blur(12px);
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            text-align: center;
+            padding: 24px;
+            z-index: 100;
+            transition: opacity 0.25s ease;
+        }
+
+        #overlay.overlay-hidden {
+            opacity: 0;
+            pointer-events: none;
+        }
+
+        #overlay-spinner {
+            width: 36px;
+            height: 36px;
+            border: 3px solid rgba(255, 255, 255, 0.15);
+            border-top-color: #5eead4;
+            border-radius: 50%;
+            animation: spin 0.8s linear infinite;
+            margin-bottom: 16px;
+        }
+
+        @keyframes spin {
+            to { transform: rotate(360deg); }
+        }
+
+        #overlay-message {
+            font-size: 1.15rem;
+            font-weight: 700;
+            margin-bottom: 8px;
+        }
+
+        #overlay-submessage {
+            font-size: 0.9rem;
+            color: var(--text-dim);
+            max-width: 300px;
+        }
+
+        #retry-btn {
+            display: none;
+            margin-top: 18px;
+            padding: 10px 22px;
+            border-radius: 999px;
+            border: 1px solid #5eead4;
+            background: rgba(94, 234, 212, 0.14);
+            color: #5eead4;
+            font-weight: 700;
+            font-size: 0.9rem;
+            cursor: pointer;
+        }
     </style>
 </head>
 
@@ -267,6 +328,7 @@
         <div id="overlay-spinner"></div>
         <div id="overlay-message">Connecting to game...</div>
         <div id="overlay-submessage">Make sure the desktop game is open</div>
+        <button id="retry-btn" type="button">Reconnect</button>
     </div>
 
     <div id="camera-preview">
@@ -337,6 +399,7 @@
 
     </div>
 
+    <script src="https://cdn.socket.io/4.8.1/socket.io.min.js" crossorigin="anonymous"></script>
     <script src="https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
     <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>

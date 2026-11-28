@@ -31,6 +31,7 @@
   <!-- MediaPipe dependencies -->
   <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
   <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.socket.io/4.8.1/socket.io.min.js" crossorigin="anonymous"></script>
   <script src="https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 
@@ -169,6 +170,107 @@
 
     .status-dot.active {
       background: #10B981;
+    }
+
+    #live-hud-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 6px;
+    }
+
+    .live-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: rgba(0, 0, 0, 0.5);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 999px;
+      padding: 4px 10px;
+      font-size: 11px;
+      font-weight: 600;
+      color: rgba(255, 255, 255, 0.85);
+      cursor: pointer;
+    }
+
+    .live-pill-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: #10B981;
+      box-shadow: 0 0 6px #10B981;
+    }
+
+    #leaderboard-panel {
+      display: none;
+      margin-top: 6px;
+      width: 230px;
+      background: rgba(13, 17, 23, 0.85);
+      -webkit-backdrop-filter: blur(12px);
+      backdrop-filter: blur(12px);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 12px;
+      padding: 10px 12px;
+      font-size: 12px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+    }
+
+    #leaderboard-panel.open {
+      display: block;
+    }
+
+    .lb-header {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.6px;
+      color: #5eead4;
+      margin-bottom: 6px;
+      display: flex;
+      justify-content: space-between;
+    }
+
+    .lb-row {
+      display: flex;
+      justify-content: space-between;
+      padding: 3px 0;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .lb-row:last-child {
+      border-bottom: none;
+    }
+
+    .lb-name {
+      max-width: 135px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: rgba(255, 255, 255, 0.9);
+    }
+
+    .lb-dist {
+      color: #10B981;
+      font-weight: 600;
+    }
+
+    .ob-btn-secondary {
+      width: 100%;
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.2);
+      padding: 11px;
+      border-radius: 8px;
+      color: rgba(255, 255, 255, 0.9);
+      font-weight: 600;
+      font-size: 14px;
+      cursor: pointer;
+      margin-top: 10px;
+      transition: background 0.2s;
+    }
+
+    .ob-btn-secondary:hover {
+      background: rgba(255, 255, 255, 0.16);
     }
 
     #camera-preview {
@@ -347,6 +449,7 @@
       <input type="email" id="signin-email" class="ob-input" placeholder="Email Address">
       <input type="password" id="signin-password" class="ob-input" placeholder="Password">
       <button class="ob-btn" onclick="signIn()">Play Game</button>
+      <button class="ob-btn-secondary" type="button" onclick="playAsGuest()">Quick Play (Guest)</button>
       <div class="ob-link" onclick="switchScreen('screen-signup')">Don't have an account? Sign Up</div>
       <div id="signin-error" class="error-text"></div>
     </div>
@@ -359,6 +462,7 @@
       <input type="email" id="signup-email" class="ob-input" placeholder="Email Address">
       <input type="password" id="signup-password" class="ob-input" placeholder="Password">
       <button class="ob-btn" onclick="signUp()">Register & Play</button>
+      <button class="ob-btn-secondary" type="button" onclick="playAsGuest()">Quick Play (Guest)</button>
       <div class="ob-link" onclick="switchScreen('screen-signin')">Already have an account? Sign In</div>
       <div id="signup-error" class="error-text"></div>
     </div>
@@ -397,6 +501,26 @@
         <span id="mobile-status-text">Creating Room...</span>
       </div>
     </div>
+
+    <!-- Live Online & Leaderboard Pill -->
+    <div id="live-hud-bar">
+      <div id="live-online-pill" class="live-pill" title="Active live connections" style="display: none;">
+        <span class="live-pill-dot"></span>
+        <span id="live-online-count">1 online</span>
+      </div>
+      <button id="leaderboard-toggle" class="live-pill" type="button" onclick="toggleLeaderboard()">
+        Top Drivers
+      </button>
+    </div>
+    <div id="leaderboard-panel">
+      <div class="lb-header">
+        <span>Live Leaderboard</span>
+        <span id="lb-mode-tag">DB</span>
+      </div>
+      <div id="leaderboard-rows">
+        <div class="lb-row"><span class="lb-name">Loading...</span><span class="lb-dist">0 m</span></div>
+      </div>
+    </div>
   </div>
 
   <script>
@@ -407,18 +531,50 @@
     }
 
     function startGameFlow() {
-      // Fade out the entire onboarding UI
+      // Fade out the entire onboarding UI quickly
       const ui = document.getElementById('onboarding-ui');
+      if (!ui || ui.dataset.started === '1') return;
+      ui.dataset.started = '1';
       ui.style.opacity = '0';
       setTimeout(() => {
         ui.style.display = 'none';
-        // Tell the 3D game to actually start running
         if (window.start3DGame) window.start3DGame();
-      }, 800);
+      }, 300);
+    }
+
+    function playAsGuest() {
+      let guestId = localStorage.getItem('vistara_guest_id');
+      if (!guestId) {
+        guestId = 'g_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+        localStorage.setItem('vistara_guest_id', guestId);
+      }
+      if (!localStorage.getItem('vistara_user')) {
+        localStorage.setItem('vistara_guest_name', 'Guest #' + guestId.slice(2, 6).toUpperCase());
+      }
+      startGameFlow();
+    }
+
+    function toggleLeaderboard() {
+      const panel = document.getElementById('leaderboard-panel');
+      if (!panel) return;
+      panel.classList.toggle('open');
+      if (panel.classList.contains('open') && window.refreshLeaderboard) {
+        window.refreshLeaderboard();
+      }
+    }
+
+    async function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        return await fetch(url, { ...options, signal: controller.signal });
+      } finally {
+        clearTimeout(timer);
+      }
     }
 
     async function signIn() {
-      const email = document.getElementById('signin-email').value;
+      const email = document.getElementById('signin-email').value.trim();
       const password = document.getElementById('signin-password').value;
       const errorDiv = document.getElementById('signin-error');
 
@@ -428,39 +584,42 @@
       }
 
       errorDiv.textContent = '';
-      try {
-        const btn = document.querySelector('#screen-signin .ob-btn');
-        const oldText = btn.textContent;
-        btn.textContent = 'Loading...';
+      const btn = document.querySelector('#screen-signin .ob-btn');
+      const oldText = btn.textContent;
+      btn.textContent = 'Loading...';
+      btn.disabled = true;
 
-        const res = await fetch('/api/auth/signin', {
+      try {
+        const res = await fetchWithTimeout('/api/auth/signin', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ email, password })
         });
 
-        btn.textContent = oldText;
         const data = await res.json();
 
         if (!res.ok) {
           errorDiv.textContent = data.error || 'Sign in failed';
         } else {
-          // Save session
           if (data.user) {
             localStorage.setItem('vistara_user', JSON.stringify(data.user));
-            console.log('User signed in:', data.user.name);
           }
           startGameFlow();
         }
       } catch (err) {
         console.error('Signin fetch error:', err);
-        errorDiv.textContent = 'Connection error. Is the backend deployed?';
+        errorDiv.textContent = err.name === 'AbortError'
+          ? 'Server busy — try again or use Quick Play (Guest).'
+          : 'Connection error. Try Quick Play (Guest) or retry.';
+      } finally {
+        btn.textContent = oldText;
+        btn.disabled = false;
       }
     }
 
     async function signUp() {
-      const name = document.getElementById('signup-name').value;
-      const email = document.getElementById('signup-email').value;
+      const name = document.getElementById('signup-name').value.trim();
+      const email = document.getElementById('signup-email').value.trim();
       const password = document.getElementById('signup-password').value;
       const errorDiv = document.getElementById('signup-error');
 
@@ -470,43 +629,53 @@
       }
 
       errorDiv.textContent = '';
-      try {
-        const btn = document.querySelector('#screen-signup .ob-btn');
-        const oldText = btn.textContent;
-        btn.textContent = 'Loading...';
+      const btn = document.querySelector('#screen-signup .ob-btn');
+      const oldText = btn.textContent;
+      btn.textContent = 'Loading...';
+      btn.disabled = true;
 
-        const res = await fetch('/api/auth/signup', {
+      try {
+        const res = await fetchWithTimeout('/api/auth/signup', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ name, email, password })
         });
 
-        btn.textContent = oldText;
         const data = await res.json();
 
         if (!res.ok) {
           errorDiv.textContent = data.error || 'Sign up failed';
         } else {
-          // Save session
           if (data.user) {
             localStorage.setItem('vistara_user', JSON.stringify(data.user));
-            console.log('User registered:', data.user.name);
           }
           startGameFlow();
         }
       } catch (err) {
         console.error('Signup fetch error:', err);
-        errorDiv.textContent = 'Connection error. Is the backend deployed?';
+        errorDiv.textContent = err.name === 'AbortError'
+          ? 'Server busy — try again or use Quick Play (Guest).'
+          : 'Connection error. Try Quick Play (Guest) or retry.';
+      } finally {
+        btn.textContent = oldText;
+        btn.disabled = false;
       }
     }
 
-    // Check for existing session on load
+    // Check for existing session on load and bind Enter-key submit
     window.addEventListener('DOMContentLoaded', () => {
       const savedUser = localStorage.getItem('vistara_user');
       if (savedUser) {
-        // Auto-start if session exists
         startGameFlow();
       }
+      ['signin-email', 'signin-password'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.addEventListener('keydown', (e) => { if (e.key === 'Enter') signIn(); });
+      });
+      ['signup-name', 'signup-email', 'signup-password'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.addEventListener('keydown', (e) => { if (e.key === 'Enter') signUp(); });
+      });
     });
   </script>
 

@@ -1,105 +1,289 @@
-// Mobile Controller Logic
+// Mobile Controller Logic (Socket.IO Primary + Hardened PeerJS Fallback)
 
 document.addEventListener('DOMContentLoaded', () => {
-
     const urlParams = new URLSearchParams(window.location.search);
+    const roomId = urlParams.get('r');
     const hostPeerId = urlParams.get('p');
+    const rtParam = urlParams.get('rt');
 
     const overlay = document.getElementById('overlay');
     const overlayMessage = document.getElementById('overlay-message');
     const overlaySpinner = document.getElementById('overlay-spinner');
+    const overlaySub = document.getElementById('overlay-submessage');
+    const retryBtn = document.getElementById('retry-btn');
     const statusText = document.getElementById('status-text');
     const statusDot = document.getElementById('status-dot');
 
-    if (!hostPeerId) {
-        showError("Invalid Session", "Please scan the QR code from the game again.");
+    if (!roomId && !hostPeerId) {
+        showError('Invalid Session', 'Please scan the QR code from the game again.');
         return;
     }
 
     // --- Controller State ---
     const state = {
         steer: 0, // -1 (left) to 1 (right)
-        gear: 0,   // 0 (Park), 1, 2, or 3
-        motionEnabled: false
+        gear: 0,  // 0 (Park), 1, 2, or 3
+        motionEnabled: false,
     };
 
-    // --- PeerJS Setup ---
-    const peer = new Peer({ debug: 2 });
+    const SEND_MIN_INTERVAL_MS = 33; // ~30Hz max on active change
+    const HEARTBEAT_MS = 200;        // 5Hz heartbeat when idle
+    let lastSentSteer = null;
+    let lastSentGear = null;
+    let lastSentAt = 0;
+    let sendLoopId = null;
+
+    let transport = null; // 'socketio' | 'peerjs'
+    let socket = null;
+    let peer = null;
     let conn = null;
 
-    peer.on('open', (id) => {
-        console.log('Mobile peer open with ID: ' + id);
-        connectToHost();
-    });
-
-    peer.on('error', (err) => {
-        console.error('PeerJS Error:', err);
-        showError("Connection Error", err.type || err.message);
-    });
-
-    function connectToHost() {
-        console.log('Connecting to host: ' + hostPeerId);
-        conn = peer.connect(hostPeerId, {
-            reliable: false // faster for game data
-        });
-
-        conn.on('open', () => {
-            console.log('Connected to host!');
-
-            // Visual feedback
-            hideOverlay();
-            statusText.textContent = "Connected";
-            statusDot.classList.add('connected');
-
-            // Start sending data regularly
-            setInterval(sendInputData, 1000 / 30); // 30Hz update rate
-        });
-
-        conn.on('close', () => {
-            console.log('Connection closed by host');
-            showError("Disconnected", "Game closed or connection lost.");
-            statusText.textContent = "Disconnected";
-            statusDot.classList.remove('connected');
-        });
-
-        conn.on('error', (err) => {
-            console.error('Connection error:', err);
-            showError("Connection Error", "Lost connection to the game.");
-        });
+    function showConnecting(title, subtitle) {
+        overlay.classList.remove('overlay-hidden');
+        overlaySpinner.style.display = 'block';
+        overlayMessage.textContent = title || 'Connecting to game...';
+        overlaySub.textContent = subtitle || 'Make sure the desktop game is open';
+        if (retryBtn) retryBtn.style.display = 'none';
     }
 
-    function sendInputData() {
-        if (conn && conn.open) {
-            conn.send({
-                type: 'control',
-                steer: state.steer,
-                gear: state.gear
-            });
-        }
-    }
-
-    function showError(title, message) {
+    function showError(title, message, allowRetry = false) {
         overlay.classList.remove('overlay-hidden');
         overlaySpinner.style.display = 'none';
         overlayMessage.textContent = title;
-        document.getElementById('overlay-submessage').textContent = message;
+        overlaySub.textContent = message;
+        if (retryBtn) retryBtn.style.display = allowRetry ? 'inline-block' : 'none';
     }
 
     function hideOverlay() {
         overlay.classList.add('overlay-hidden');
     }
 
+    function setConnectedUI(label) {
+        hideOverlay();
+        statusText.textContent = label || 'Connected';
+        statusDot.classList.add('connected');
+    }
+
+    function setDisconnectedUI(label) {
+        statusText.textContent = label || 'Disconnected';
+        statusDot.classList.remove('connected');
+    }
+
+    function isConnected() {
+        if (transport === 'socketio') return Boolean(socket && socket.connected);
+        if (transport === 'peerjs') return Boolean(conn && conn.open);
+        return false;
+    }
+
+    function emitControl(force = false) {
+        if (!isConnected()) return;
+        const now = performance.now();
+        const steerRounded = Math.round(state.steer * 1000) / 1000;
+        const changed = steerRounded !== lastSentSteer || state.gear !== lastSentGear;
+
+        if (!force) {
+            if (changed && now - lastSentAt < SEND_MIN_INTERVAL_MS) return;
+            if (!changed && now - lastSentAt < HEARTBEAT_MS) return;
+        }
+
+        lastSentSteer = steerRounded;
+        lastSentGear = state.gear;
+        lastSentAt = now;
+
+        if (transport === 'socketio') {
+            socket.volatile.emit('control', { s: steerRounded, g: state.gear });
+        } else if (transport === 'peerjs') {
+            conn.send({
+                type: 'control',
+                steer: steerRounded,
+                gear: state.gear,
+            });
+        }
+    }
+
+    function startSendLoop() {
+        if (sendLoopId) return;
+        sendLoopId = setInterval(() => emitControl(false), SEND_MIN_INTERVAL_MS);
+    }
+
+    async function resolveRealtimeUrl() {
+        if (rtParam) return rtParam.replace(/\/+$/, '');
+        try {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 1500);
+            const res = await fetch('/api/config', { signal: controller.signal });
+            clearTimeout(timer);
+            if (res.ok) {
+                const cfg = await res.json();
+                if (cfg && cfg.realtimeUrl) return String(cfg.realtimeUrl).replace(/\/+$/, '');
+            }
+        } catch {
+            // Fall back to same origin
+        }
+        return window.location.origin;
+    }
+
+    // --- Socket.IO Transport ---
+    async function initSocketIO() {
+        if (typeof io === 'undefined') {
+            if (hostPeerId) return initPeerJS();
+            showError('Client Error', 'Real-time library failed to load.', true);
+            return;
+        }
+
+        transport = 'socketio';
+        showConnecting('Connecting to room...', `Room ${roomId}`);
+        const serverUrl = await resolveRealtimeUrl();
+
+        if (socket) {
+            socket.removeAllListeners();
+            socket.disconnect();
+        }
+
+        socket = io(serverUrl, {
+            transports: ['websocket', 'polling'],
+            reconnection: true,
+            reconnectionAttempts: Infinity,
+            reconnectionDelay: 400,
+            reconnectionDelayMax: 2500,
+        });
+
+        const joinRoom = () => {
+            socket.emit('controller:join', { roomId }, (resp) => {
+                if (resp && resp.ok) {
+                    setConnectedUI('Live Relay');
+                    startSendLoop();
+                    emitControl(true);
+                } else {
+                    setDisconnectedUI('Room Error');
+                    showError(
+                        'Session Expired',
+                        (resp && resp.error) || 'Please scan the QR code from the desktop game again.',
+                        true
+                    );
+                }
+            });
+        };
+
+        socket.on('connect', joinRoom);
+
+        socket.on('disconnect', () => {
+            setDisconnectedUI('Reconnecting...');
+            showConnecting('Reconnecting...', 'Restoring live connection');
+        });
+
+        socket.on('host:disconnected', () => {
+            setDisconnectedUI('Host paused');
+            showConnecting('Waiting for desktop...', 'Desktop game temporarily disconnected');
+        });
+
+        socket.on('host:reconnected', () => {
+            setConnectedUI('Live Relay');
+            emitControl(true);
+        });
+
+        socket.on('controller:replaced', () => {
+            setDisconnectedUI('Replaced');
+            showError('Controller Replaced', 'Another phone scanned this QR code.', false);
+            socket.disconnect();
+        });
+
+        socket.on('connect_error', (err) => {
+            console.error('Socket.IO connect error:', err);
+            setDisconnectedUI('Retrying...');
+        });
+    }
+
+    // --- Hardened PeerJS Fallback ---
+    function initPeerJS() {
+        if (typeof Peer === 'undefined') {
+            showError('Connection Error', 'Networking library unavailable.', true);
+            return;
+        }
+
+        transport = 'peerjs';
+        showConnecting('Connecting P2P...', 'Establishing direct link to game');
+
+        if (peer) {
+            try { peer.destroy(); } catch {}
+        }
+
+        peer = new Peer({
+            debug: 1,
+            config: {
+                iceServers: [
+                    { urls: 'stun:stun.l.google.com:19302' },
+                    { urls: 'stun:stun1.l.google.com:19302' },
+                    { urls: 'stun:stun.cloudflare.com:3478' },
+                ],
+            },
+        });
+
+        peer.on('open', () => {
+            connectToHost();
+        });
+
+        peer.on('disconnected', () => {
+            setDisconnectedUI('Reconnecting...');
+            setTimeout(() => {
+                if (peer && !peer.destroyed && peer.disconnected) {
+                    peer.reconnect();
+                }
+            }, 800);
+        });
+
+        peer.on('error', (err) => {
+            console.error('PeerJS Error:', err);
+            setDisconnectedUI('Error');
+            showError('Connection Error', err.type || err.message || 'Unable to reach desktop host.', true);
+        });
+    }
+
+    function connectToHost() {
+        if (!peer || !hostPeerId) return;
+        conn = peer.connect(hostPeerId, {
+            reliable: false, // faster for real-time game input
+        });
+
+        conn.on('open', () => {
+            setConnectedUI('Connected');
+            startSendLoop();
+            emitControl(true);
+        });
+
+        conn.on('close', () => {
+            setDisconnectedUI('Disconnected');
+            showError('Disconnected', 'Game closed or connection lost.', true);
+        });
+
+        conn.on('error', (err) => {
+            console.error('Connection error:', err);
+            setDisconnectedUI('Error');
+            showError('Connection Error', 'Lost connection to the game.', true);
+        });
+    }
+
+    if (retryBtn) {
+        retryBtn.addEventListener('click', () => {
+            if (roomId) initSocketIO();
+            else if (hostPeerId) initPeerJS();
+        });
+    }
+
+    if (roomId) {
+        initSocketIO();
+    } else {
+        initPeerJS();
+    }
+
     // --- Steer Slider Setup ---
     const steerSlider = document.getElementById('steer-slider');
 
     function updateSliderBackground(val) {
-        // val is -1 to 1. Map -1 to 0%, 1 to 100%
         const percent = ((parseFloat(val) + 1) / 2) * 100;
-        // The teal fill grows from the left side up to the thumb
         steerSlider.style.background = `linear-gradient(to right, #5eead4 0%, #5eead4 ${percent}%, #1d2128 ${percent}%, #1d2128 100%)`;
     }
 
-    // Initialize background
     updateSliderBackground(0);
 
     steerSlider.addEventListener('input', (e) => {
@@ -109,6 +293,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         state.steer = parseFloat(e.target.value);
         updateSliderBackground(state.steer);
+        emitControl(false);
     });
 
     function resetSlider() {
@@ -116,10 +301,13 @@ document.addEventListener('DOMContentLoaded', () => {
             state.steer = 0;
             steerSlider.value = 0;
             updateSliderBackground(0);
+            emitControl(true);
         }
     }
 
     steerSlider.addEventListener('touchend', resetSlider);
+    steerSlider.addEventListener('touchcancel', resetSlider);
+    steerSlider.addEventListener('pointercancel', resetSlider);
     steerSlider.addEventListener('mouseup', resetSlider);
     steerSlider.addEventListener('mouseleave', resetSlider);
 
@@ -141,9 +329,8 @@ document.addEventListener('DOMContentLoaded', () => {
             cameraPreview.style.display = 'block';
             initMediaPipe();
 
-            // Visual feedback on slider
             steerSlider.style.opacity = '0.4';
-            steerSlider.style.pointerEvents = 'none'; // let the camera drive it
+            steerSlider.style.pointerEvents = 'none';
 
             if (navigator.vibrate) navigator.vibrate(20);
         } else {
@@ -155,7 +342,6 @@ document.addEventListener('DOMContentLoaded', () => {
                 camera.stop();
             }
 
-            // Restore slider
             steerSlider.style.opacity = '1';
             steerSlider.style.pointerEvents = 'auto';
             resetSlider();
@@ -168,20 +354,18 @@ document.addEventListener('DOMContentLoaded', () => {
     function initMediaPipe() {
         if (hands) {
             camera.start();
-            return; // Already initialized
+            return;
         }
 
         hands = new window.Hands({
-            locateFile: (file) => {
-                return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
-            }
+            locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`,
         });
 
         hands.setOptions({
             maxNumHands: 2,
             modelComplexity: 0,
             minDetectionConfidence: 0.5,
-            minTrackingConfidence: 0.5
+            minTrackingConfidence: 0.5,
         });
 
         hands.onResults(onHandResults);
@@ -192,7 +376,7 @@ document.addEventListener('DOMContentLoaded', () => {
             },
             width: 320,
             height: 240,
-            facingMode: 'user' // Front camera typically preferred for driving
+            facingMode: 'user',
         });
 
         camera.start();
@@ -201,15 +385,11 @@ document.addEventListener('DOMContentLoaded', () => {
     function onHandResults(results) {
         if (!state.motionEnabled) return;
 
-        // Draw preview
         canvasCtx.save();
         canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
         canvasCtx.drawImage(results.image, 0, 0, canvasElement.width, canvasElement.height);
 
-        // Calculate steering based on exact same logic as desktop
         if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
-
-            // Draw landmarks for visual feedback
             for (const landmarks of results.multiHandLandmarks) {
                 for (const point of landmarks) {
                     canvasCtx.beginPath();
@@ -220,40 +400,29 @@ document.addEventListener('DOMContentLoaded', () => {
             }
 
             if (results.multiHandLandmarks.length >= 2) {
-                // Two Hands Logic - steering wheel angle simulation
                 const hand1 = results.multiHandLandmarks[0][9];
                 const hand2 = results.multiHandLandmarks[1][9];
-
-                // Sort left to right
                 const sortedHands = hand1.x < hand2.x ? [hand1, hand2] : [hand2, hand1];
                 const leftHand = sortedHands[0];
                 const rightHand = sortedHands[1];
 
                 const dx = rightHand.x - leftHand.x;
                 const dy = rightHand.y - leftHand.y;
-
-                // raw angle mapping, exactly matched to desktop logic
-                // dy > 0 means right hand is lower than left (steering right)
                 const steerValueRaw = (dy / Math.max(dx, 0.1)) * 15.0;
                 state.steer = Math.max(-1, Math.min(1, steerValueRaw));
-
             } else {
-                // One Hand Logic - horizontal position mapping
                 const landmarks = results.multiHandLandmarks[0];
-                const x = landmarks[9].x; // X coordinate of middle finger base (0.0 to 1.0)
-
-                // exactly matched to desktop logic
+                const x = landmarks[9].x;
                 state.steer = Math.max(-1, Math.min(1, (x - 0.5) * 15.0));
             }
         } else {
-            // No hands detected, return to center
             state.steer = 0;
         }
         canvasCtx.restore();
 
-        // Update the visual slider to reflect motion steering!
         steerSlider.value = state.steer;
         updateSliderBackground(state.steer);
+        emitControl(false);
     }
 
     // --- Mode Toggle Setup ---
@@ -272,27 +441,22 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function setGear(gearLevel) {
         state.gear = gearLevel;
-
-        gearBtns.forEach(btn => btn.classList.remove('active'));
-
-        // Find the button with matching data-gear value
+        gearBtns.forEach((btn) => btn.classList.remove('active'));
         const activeBtn = document.querySelector(`.gear-btn[data-gear="${gearLevel}"]`);
         if (activeBtn) activeBtn.classList.add('active');
+        emitControl(true);
 
-        // Haptic feedback if supported
         if (navigator.vibrate) {
-            navigator.vibrate(20); // short buzz
+            navigator.vibrate(20);
         }
     }
 
-    // Initialize gear to 'P' (0)
     setGear(0);
 
-    gearBtns.forEach(btn => {
+    gearBtns.forEach((btn) => {
         btn.addEventListener('click', () => {
-            let gearVal = btn.getAttribute('data-gear');
-            setGear(parseInt(gearVal));
+            const gearVal = btn.getAttribute('data-gear');
+            setGear(parseInt(gearVal, 10));
         });
     });
-
 });

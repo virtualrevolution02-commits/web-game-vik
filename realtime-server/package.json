@@ -1,0 +1,21 @@
+{
+  "name": "vistara-realtime-server",
+  "version": "1.0.0",
+  "description": "High-concurrency Socket.IO real-time relay and live leaderboard server for Vistara Drive",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "bcryptjs": "^2.4.3",
+    "pg": "^8.11.3",
+    "socket.io": "^4.8.1"
+  },
+  "devDependencies": {
+    "socket.io-client": "^4.8.1"
+  }
+}

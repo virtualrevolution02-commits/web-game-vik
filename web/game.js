@@ -118,7 +118,17 @@
         gear: 0, // 0 (Park) to 3
         peer: null,
         conn: null,
+        socket: null,
+        roomId: null,
+        realtimeUrl: '',
+        mode: 'none', // 'socketio' | 'peerjs'
     };
+
+    let lastFlutterEmitAt = 0;
+    let maxTopSpeedReached = 0;
+    let lastLeaderboardEmitAt = 0;
+    let lastDbLeaderboardSyncAt = 0;
+    let lastSyncedBestDistance = 0;
 
     // ─── UTILS ────────────────────────────────────────────────────────────────
     function sendMessageToFlutter(message) {
@@ -403,18 +413,20 @@
         // Start rendering the background immediately
         animate();
 
-        // Let's pretend loading takes a brief moment
-        setTimeout(() => {
+        // Fast startup: show Sign In immediately (no artificial 5s delay)
+        requestAnimationFrame(() => {
             const bar = document.getElementById('loading-progress');
             if (bar) bar.style.width = '100%';
-
-            setTimeout(() => {
-                // Initial load complete, show welcome screen
-                if (typeof switchScreen === 'function') {
-                    switchScreen('screen-signin');
-                }
-            }, 800);
-        }, 5000);
+            const ui = document.getElementById('onboarding-ui');
+            const alreadyDismissed = ui && ui.dataset.started === '1';
+            if (!alreadyDismissed && !gameLoopStarted && typeof switchScreen === 'function') {
+                setTimeout(() => {
+                    if (!gameLoopStarted && (!ui || ui.dataset.started !== '1')) {
+                        switchScreen('screen-signin');
+                    }
+                }, 220);
+            }
+        });
     }
 
     // ─── GROUND ────────────────────────────────────────────────────────────────
@@ -1662,45 +1674,253 @@
         }
     };
 
-    function initMobileControl() {
+    function getDriverIdentity() {
+        let user = null;
+        try {
+            const raw = localStorage.getItem('vistara_user');
+            if (raw) user = JSON.parse(raw);
+        } catch {}
+        let guestId = localStorage.getItem('vistara_guest_id');
+        if (!guestId) {
+            guestId = 'g_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+            localStorage.setItem('vistara_guest_id', guestId);
+        }
+        const guestName = localStorage.getItem('vistara_guest_name') || ('Guest #' + guestId.slice(2, 6).toUpperCase());
+        return {
+            userId: user && user.id ? user.id : null,
+            guestId,
+            name: (user && (user.name || user.email)) ? String(user.name || user.email).slice(0, 40) : guestName,
+        };
+    }
+
+    function renderLeaderboardRows(rows, modeLabel) {
+        const container = document.getElementById('leaderboard-rows');
+        const modeTag = document.getElementById('lb-mode-tag');
+        if (modeTag && modeLabel) modeTag.textContent = modeLabel;
+        if (!container) return;
+
+        container.textContent = '';
+        if (!Array.isArray(rows) || rows.length === 0) {
+            const emptyRow = document.createElement('div');
+            emptyRow.className = 'lb-row';
+            const label = document.createElement('span');
+            label.className = 'lb-name';
+            label.textContent = 'Start driving to set a record!';
+            emptyRow.appendChild(label);
+            container.appendChild(emptyRow);
+            return;
+        }
+
+        rows.slice(0, 10).forEach((entry, index) => {
+            const row = document.createElement('div');
+            row.className = 'lb-row';
+
+            const nameSpan = document.createElement('span');
+            nameSpan.className = 'lb-name';
+            nameSpan.textContent = `${index + 1}. ${entry.name || 'Driver'}`;
+
+            const distSpan = document.createElement('span');
+            distSpan.className = 'lb-dist';
+            distSpan.textContent = `${Math.round(Number(entry.bestDistance || 0))} m`;
+
+            row.appendChild(nameSpan);
+            row.appendChild(distSpan);
+            container.appendChild(row);
+        });
+    }
+
+    window.refreshLeaderboard = async function () {
+        try {
+            const base = mobileControl.mode === 'socketio' && mobileControl.realtimeUrl
+                ? mobileControl.realtimeUrl
+                : '';
+            const res = await fetch(`${base}/api/leaderboard`);
+            if (res.ok) {
+                const data = await res.json();
+                renderLeaderboardRows(data.leaderboard || [], mobileControl.mode === 'socketio' ? 'LIVE' : 'DB');
+            }
+        } catch (err) {
+            console.warn('Leaderboard fetch failed:', err);
+        }
+    };
+
+    function renderQRCode(qrContainer, qrcodeElement, mobileUrl) {
+        qrcodeElement.innerHTML = '';
+        new QRCode(qrcodeElement, {
+            text: mobileUrl,
+            width: 128,
+            height: 128,
+            colorDark: "#000000",
+            colorLight: "transparent",
+            correctLevel: QRCode.CorrectLevel.L
+        });
+        qrContainer.style.display = 'block';
+    }
+
+    async function resolveRealtimeServer() {
+        const params = new URLSearchParams(window.location.search);
+        const rtParam = params.get('rt');
+        if (rtParam) {
+            return { realtimeUrl: rtParam.replace(/\/+$/, ''), forceSocket: true };
+        }
+        if (window.REALTIME_SERVER_URL) {
+            return { realtimeUrl: String(window.REALTIME_SERVER_URL).replace(/\/+$/, ''), forceSocket: true };
+        }
+        try {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 1500);
+            const res = await fetch('/api/config', { signal: controller.signal });
+            clearTimeout(timer);
+            if (res.ok) {
+                const cfg = await res.json();
+                if (cfg && (cfg.realtimeUrl || cfg.selfHosted)) {
+                    return {
+                        realtimeUrl: (cfg.realtimeUrl || window.location.origin).replace(/\/+$/, ''),
+                        forceSocket: true,
+                    };
+                }
+            }
+        } catch {}
+        return { realtimeUrl: '', forceSocket: false };
+    }
+
+    async function initMobileControl() {
         const qrContainer = document.getElementById('qr-container');
         const qrcodeElement = document.getElementById('qrcode');
         const statusText = document.getElementById('mobile-status-text');
         const statusDot = document.querySelector('.mobile-dot');
 
-        if (!qrContainer || typeof Peer === 'undefined') return;
+        if (!qrContainer) return;
 
-        mobileControl.peer = new Peer({ debug: 2 });
+        const cfg = await resolveRealtimeServer();
+        if (cfg.forceSocket && typeof io !== 'undefined') {
+            startSocketIOHost(cfg.realtimeUrl, qrContainer, qrcodeElement, statusText, statusDot);
+        } else {
+            startPeerJSHost(qrContainer, qrcodeElement, statusText, statusDot);
+        }
+    }
 
-        mobileControl.peer.on('open', (id) => {
-            console.log('Host Peer ID:', id);
-            statusText.textContent = "Waiting for connection...";
+    function startSocketIOHost(realtimeUrl, qrContainer, qrcodeElement, statusText, statusDot) {
+        mobileControl.mode = 'socketio';
+        mobileControl.realtimeUrl = realtimeUrl;
+        let fellBackToPeer = false;
 
-            // Build absolute URL for mobile.html
-            const loc = window.location;
-            const mobileUrl = `${loc.protocol}//${loc.host}/mobile.html?p=${id}`;
+        const socket = io(realtimeUrl, {
+            transports: ['websocket', 'polling'],
+            reconnection: true,
+            reconnectionAttempts: Infinity,
+            reconnectionDelay: 500,
+            reconnectionDelayMax: 3000,
+        });
+        mobileControl.socket = socket;
 
-            // Generate QR Code
-            qrcodeElement.innerHTML = '';
-            new QRCode(qrcodeElement, {
-                text: mobileUrl,
-                width: 128,
-                height: 128,
-                colorDark: "#000000",
-                colorLight: "transparent",
-                correctLevel: QRCode.CorrectLevel.L
+        const fallbackTimer = setTimeout(() => {
+            if (!socket.connected && !fellBackToPeer && typeof Peer !== 'undefined') {
+                fellBackToPeer = true;
+                console.warn('Socket.IO connect timeout; falling back to PeerJS.');
+                socket.disconnect();
+                startPeerJSHost(qrContainer, qrcodeElement, statusText, statusDot);
+            }
+        }, 4000);
+
+        socket.on('connect', () => {
+            clearTimeout(fallbackTimer);
+            socket.emit('host:join', { roomId: mobileControl.roomId || undefined }, (resp) => {
+                if (!resp || !resp.ok) return;
+                mobileControl.roomId = resp.roomId;
+
+                const loc = window.location;
+                let mobileUrl = `${loc.protocol}//${loc.host}/mobile.html?r=${encodeURIComponent(resp.roomId)}`;
+                if (realtimeUrl && realtimeUrl !== `${loc.protocol}//${loc.host}`) {
+                    mobileUrl += `&rt=${encodeURIComponent(realtimeUrl)}`;
+                }
+
+                if (resp.controllerConnected) {
+                    mobileControl.connected = true;
+                    statusText.textContent = "Connected (Live Relay)";
+                    statusDot.classList.add('active');
+                    qrContainer.style.display = 'none';
+                } else {
+                    mobileControl.connected = false;
+                    statusText.textContent = `Waiting (${resp.roomId})`;
+                    statusDot.classList.remove('active');
+                    renderQRCode(qrContainer, qrcodeElement, mobileUrl);
+                }
             });
+        });
+
+        socket.on('controller:connected', () => {
+            mobileControl.connected = true;
+            statusText.textContent = "Connected (Live Relay)";
+            statusDot.classList.add('active');
+            qrContainer.style.display = 'none';
+        });
+
+        socket.on('controller:disconnected', () => {
+            mobileControl.connected = false;
+            mobileControl.steerValue = 0;
+            statusText.textContent = `Waiting (${mobileControl.roomId || ''})`;
+            statusDot.classList.remove('active');
             qrContainer.style.display = 'block';
         });
 
+        socket.on('control', (data) => {
+            if (!data) return;
+            mobileControl.steerValue = Number(data.steer || 0) * 15.0;
+            mobileControl.gear = typeof data.gear === 'number' ? data.gear : 0;
+        });
+
+        socket.on('stats:online', (stats) => {
+            const pill = document.getElementById('live-online-pill');
+            const countEl = document.getElementById('live-online-count');
+            if (pill && countEl && stats && typeof stats.online === 'number') {
+                pill.style.display = 'inline-flex';
+                countEl.textContent = `${stats.online} online`;
+            }
+        });
+
+        socket.on('leaderboard:update', (payload) => {
+            if (payload && Array.isArray(payload.leaderboard)) {
+                renderLeaderboardRows(payload.leaderboard, 'LIVE');
+            }
+        });
+
+        socket.on('disconnect', () => {
+            mobileControl.connected = false;
+            mobileControl.steerValue = 0;
+            statusDot.classList.remove('active');
+            statusText.textContent = "Reconnecting relay...";
+        });
+    }
+
+    function startPeerJSHost(qrContainer, qrcodeElement, statusText, statusDot) {
+        if (typeof Peer === 'undefined') return;
+        mobileControl.mode = 'peerjs';
+
+        mobileControl.peer = new Peer({
+            debug: 1,
+            config: {
+                iceServers: [
+                    { urls: 'stun:stun.l.google.com:19302' },
+                    { urls: 'stun:stun1.l.google.com:19302' },
+                    { urls: 'stun:stun.cloudflare.com:3478' },
+                ],
+            },
+        });
+
+        mobileControl.peer.on('open', (id) => {
+            statusText.textContent = "Waiting for connection...";
+            const loc = window.location;
+            const mobileUrl = `${loc.protocol}//${loc.host}/mobile.html?p=${id}`;
+            renderQRCode(qrContainer, qrcodeElement, mobileUrl);
+        });
+
         mobileControl.peer.on('connection', (conn) => {
-            console.log('Mobile device connected!');
             mobileControl.conn = conn;
             mobileControl.connected = true;
 
             statusText.textContent = "Connected";
             statusDot.classList.add('active');
-            // Hide QR code to clean up UI once connected
             qrContainer.style.display = 'none';
 
             conn.on('data', (data) => {
@@ -1713,14 +1933,22 @@
             });
 
             conn.on('close', () => {
-                console.log('Mobile device disconnected');
                 mobileControl.connected = false;
                 mobileControl.steerValue = 0;
 
                 statusText.textContent = "Waiting for connection...";
                 statusDot.classList.remove('active');
-                qrContainer.style.display = 'block'; // Show QR again
+                qrContainer.style.display = 'block';
             });
+        });
+
+        mobileControl.peer.on('disconnected', () => {
+            statusText.textContent = "Reconnecting P2P...";
+            setTimeout(() => {
+                if (mobileControl.peer && !mobileControl.peer.destroyed && mobileControl.peer.disconnected) {
+                    mobileControl.peer.reconnect();
+                }
+            }, 1000);
         });
 
         mobileControl.peer.on('error', (err) => {
@@ -1963,7 +2191,48 @@
         if (v.speed > 0.5) {
             emitSmoke(true);
         }
-        if (gameStarted) sendMessageToFlutter({ type: 'gameState', speed: Math.round(v.speed * 10), drifting: v.isDrifting });
+
+        const displaySpeed = Math.round(v.speed * 5);
+        if (displaySpeed > maxTopSpeedReached) maxTopSpeedReached = displaySpeed;
+
+        const nowMs = performance.now();
+        if (gameStarted && nowMs - lastFlutterEmitAt >= 66) {
+            lastFlutterEmitAt = nowMs;
+            sendMessageToFlutter({ type: 'gameState', speed: Math.round(v.speed * 10), drifting: v.isDrifting });
+        }
+
+        if (gameStarted && v.distTravelled >= 20) {
+            if (mobileControl.socket && mobileControl.socket.connected && nowMs - lastLeaderboardEmitAt >= 3000) {
+                lastLeaderboardEmitAt = nowMs;
+                const identity = getDriverIdentity();
+                mobileControl.socket.emit('score:update', {
+                    userId: identity.userId,
+                    guestId: identity.guestId,
+                    name: identity.name,
+                    distance: Math.round(v.distTravelled),
+                    topSpeed: maxTopSpeedReached,
+                });
+            } else if (
+                mobileControl.mode !== 'socketio' &&
+                nowMs - lastDbLeaderboardSyncAt >= 15000 &&
+                v.distTravelled - lastSyncedBestDistance >= 50
+            ) {
+                lastDbLeaderboardSyncAt = nowMs;
+                lastSyncedBestDistance = v.distTravelled;
+                const identity = getDriverIdentity();
+                fetch('/api/leaderboard', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        userId: identity.userId,
+                        guestId: identity.guestId,
+                        name: identity.name,
+                        distance: Math.round(v.distTravelled),
+                        topSpeed: maxTopSpeedReached,
+                    }),
+                }).catch(() => {});
+            }
+        }
     }
 
     // â”€â”€â”€ RENDER UPDATE â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -2080,9 +2349,13 @@
 
     }
 
-    // â”€â”€â”€ MAIN LOOP â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    // ─── MAIN LOOP ─────────────────────────────────────────────────────────────
     function animate() {
         requestAnimationFrame(animate);
+        if (document.hidden) {
+            clock.getDelta();
+            return;
+        }
         const frameDt = Math.min(clock.getDelta(), 0.1);
         accumulator += frameDt;
         while (accumulator >= CFG.FIXED_DT) { fixedUpdate(CFG.FIXED_DT); accumulator -= CFG.FIXED_DT; }

@@ -1,7 +1,18 @@
 {
-  "buildCommand": "if [ ! -d \"$HOME/flutter\" ]; then git clone https://github.com/flutter/flutter.git -b stable --depth 1 $HOME/flutter; fi && $HOME/flutter/bin/flutter build web --release && cp web/game.html build/web/ && cp web/game.js build/web/",
+  "buildCommand": "if [ ! -d \"$HOME/flutter\" ]; then git clone https://github.com/flutter/flutter.git -b stable --depth 1 $HOME/flutter; fi && $HOME/flutter/bin/flutter build web --release && cp web/game.html web/game.js web/mobile.html web/mobile.js build/web/",
   "outputDirectory": "build/web",
   "cleanUrls": true,
+  "headers": [
+    {
+      "source": "/(game|mobile)\\.(html|js)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=0, must-revalidate"
+        }
+      ]
+    }
+  ],
   "rewrites": [
     {
       "source": "/api/(.*)",
@@ -20,7 +31,7 @@
       "destination": "/mobile.html"
     },
     {
-      "source": "/((?!api/|game.html).*)",
+      "source": "/((?!api/|game\\.html|mobile\\.html|game\\.js|mobile\\.js).*)",
       "destination": "/index.html"
     }
   ]
