@@ -1,6 +1,6 @@
 // ═══════════════════════════════════════════════════════════════════════════
-// ISOMETRIC DRIFT — Three.js Game Engine v2
-// Porsche 911 · Infinite World · Procedural Objects · Headlights · Smoke
+// ISOMETRIC DRIFT — Three.js Game Engine v3 (Optimized 60-120FPS + Interpolated)
+// Tesla Model Y · Infinite World · Smooth Suspension & Steering · Live DB/Socket.IO
 // ═══════════════════════════════════════════════════════════════════════════
 
 (function () {
@@ -16,9 +16,9 @@
         GROUND_GRID: 0x388E3C,
 
         CAM_OFFSET: new THREE.Vector3(-22, 22, -22),
-        CAM_SMOOTH: 0.04,
+        CAM_FOLLOW_SPEED: 10.0, // frame-rate independent exponential damping
 
-        TOP_SPEED: 36, // ui shows * 5, so 36 * 5 = 180 top speed
+        TOP_SPEED: 36, // UI shows * 5 => 180 km/h
         ACCEL: 45,
         BRAKE: 55,
         DRAG: 0.975,
@@ -31,38 +31,38 @@
         GRIP_DRIFT: 0.30,
         DRIFT_THRESHOLD: 0.40,
 
-        PARTICLE_COUNT: 2000,
-        PARTICLE_SPAWN_RATE: 8,
+        PARTICLE_COUNT: 360,
+        LEAF_COUNT: 120,
 
         FIXED_DT: 1 / 60,
 
-        // World gen
-        SPAWN_RADIUS: 45,
-        DESPAWN_RADIUS: 55,
-        OBJECT_DENSITY: 0.55,
-        CELL_SIZE: 12,
+        // World gen (balanced cell size & radius for fast frame pacing)
+        SPAWN_RADIUS: 44,
+        DESPAWN_RADIUS: 56,
+        CELL_SIZE: 14,
 
         // Road
         ROAD_WIDTH: 8,
         ROAD_SEG_LEN: 30,
         ROAD_AHEAD: 10,
         ROAD_COLOR: 0x555555,
-
     };
 
     // ─── STATE ─────────────────────────────────────────────────────────────────
     let scene, camera, renderer, clock;
-    let carGroup, headlightL, headlightR, headlightGlowL, headlightGlowR;
+    let carGroup, carBodyGroup, headlightL, headlightR, headlightGlowL, headlightGlowR;
     let wheels = [];
+    let frontWheelPivots = [];
+    let tailLightMats = [];
     let groundMesh, gridMesh;
     let particlePool;
     let grassInstances, flowerStemInstances, flowerHeadInstances = [];
-    const MAX_GRASS = 50000;
-    const MAX_FLOWERS = 10000;
+    const MAX_GRASS = 6000;
+    const MAX_FLOWERS = 1500;
     let audioCtx, engineOsc, engineGain, driftNoiseNode, driftGain;
 
     // Day/Night Cycle
-    let dayNightRatio = 0.0; // 0 = Day, 1 = Night
+    let dayNightRatio = 0.0;
     let cyclePhase = 0.0;
     const DAY_SKY = new THREE.Color(0x87CEEB);
     const NIGHT_SKY = new THREE.Color(0x050510);
@@ -79,29 +79,48 @@
     const SUNSET_HEMI_SKY = new THREE.Color(0xFF9E80);
     const SUNRISE_HEMI_SKY = new THREE.Color(0xFFD180);
 
-    // Global Light Refs
+    // Pre-allocated scratch math objects (zero per-frame GC allocations)
+    const _v3A = new THREE.Vector3();
+    const _v3B = new THREE.Vector3();
+    const _v3C = new THREE.Vector3();
+    const _m4 = new THREE.Matrix4();
+    const _m4Scale = new THREE.Matrix4();
+    const _euler = new THREE.Euler();
+    const _quat = new THREE.Quaternion();
+    const _scaleV = new THREE.Vector3(1, 1, 1);
+    const _skyCol = new THREE.Color();
+    const _lightCol = new THREE.Color();
+    const _hemiCol = new THREE.Color();
+    const _camGoal = new THREE.Vector3();
+    const _lookGoal = new THREE.Vector3();
+
     let dirLight, hemiLight, ambientLight;
 
     const input = { up: false, down: false, left: false, right: false, handbrake: false };
     const vehicle = {
         pos: new THREE.Vector3(0, 0, 0),
+        prevPos: new THREE.Vector3(0, 0, 0),
+        renderPos: new THREE.Vector3(0, 0, 0),
         vel: new THREE.Vector3(0, 0, 0),
         heading: 0,
+        prevHeading: 0,
+        renderHeading: 0,
         angularVel: 0,
         speed: 0,
         isDrifting: false,
+        isBrakingVisual: false,
+        visualSteer: 0,
         slipAngle: 0,
         bodyRoll: 0,
         bodyPitch: 0,
         distTravelled: 0,
     };
 
-    // Hand Tracking State
     const handTracking = {
         enabled: false,
         handDetected: false,
-        lastX: 0.5, // 0 to 1
-        steerValue: 0, // -1 to 1
+        lastX: 0.5,
+        steerValue: 0,
         video: null,
         canvas: null,
         ctx: null,
@@ -110,12 +129,11 @@
         speedText: null,
     };
 
-    // Mobile Control State
     const mobileControl = {
         enabled: false,
         connected: false,
         steerValue: 0,
-        gear: 0, // 0 (Park) to 3
+        gear: 0,
         peer: null,
         conn: null,
         socket: null,
@@ -128,29 +146,35 @@
     let maxTopSpeedReached = 0;
     let lastLeaderboardEmitAt = 0;
     let lastDbLeaderboardSyncAt = 0;
-    let lastSyncedBestDistance = 0;
+    let lastSyncedBestDistance = -1;
+    let lastHudUpdateAt = 0;
+    let fpsFrames = 0;
+    let fpsLastAt = performance.now();
+    let currentFps = 60;
+    let wasMovingForSave = false;
 
     // ─── UTILS ────────────────────────────────────────────────────────────────
     function sendMessageToFlutter(message) {
-        // Handle InAppWebView (Android/iOS)
         if (window.flutter_inappwebview) {
             window.flutter_inappwebview.callHandler('flutterHandler', message);
         }
-        // Handle typical postMessage (Web iframe)
         const parent = window.parent || window.opener;
         if (parent && parent !== window) {
             parent.postMessage(message, '*');
         }
     }
 
-    // Shared materials — moved to top for robust initialization
-    const _treeTrunkMat = new THREE.MeshPhongMaterial({ color: 0x6B4F3A, flatShading: true });
+    function lerpAngle(a, b, t) {
+        let diff = ((b - a + Math.PI) % (Math.PI * 2)) - Math.PI;
+        if (diff < -Math.PI) diff += Math.PI * 2;
+        return a + diff * t;
+    }
 
-    // Wind Sway Shader Uniforms
+    // ─── SHARED MATERIALS & GEOMETRIES ────────────────────────────────────────
     const _windUniforms = {
         uTime: { value: 0 },
-        uWindSpeed: { value: 0.8 },
-        uWindStrength: { value: 1.2 }
+        uWindSpeed: { value: 0.85 },
+        uWindStrength: { value: 0.9 },
     };
 
     const _applyWindSway = (shader) => {
@@ -166,115 +190,60 @@
             '#include <begin_vertex>',
             `
             #include <begin_vertex>
-            float swayTime = uTime * uWindSpeed;
-            // Multi-frequency wind for "gustiness"
-            float gust = sin(swayTime * 0.3) * 0.5 + 0.5;
-            float freq1 = sin(swayTime + position.y * 0.5 + modelMatrix[3][0] * 0.2);
-            float freq2 = sin(swayTime * 2.1 + position.y * 1.2 + modelMatrix[3][2] * 0.15) * 0.3;
-            float swayX = (freq1 + freq2) * uWindStrength * (position.y * 0.1) * (0.8 + gust * 0.4);
-            float swayZ = cos(swayTime * 0.7 + position.y * 0.4 + modelMatrix[3][2] * 0.25) * uWindStrength * (position.y * 0.08);
-            transformed.x += swayX;
-            transformed.z += swayZ;
-            `
-        );
-        shader.fragmentShader = `
-            uniform float uTime;
-        ` + shader.fragmentShader;
-        shader.fragmentShader = shader.fragmentShader.replace(
-            '#include <dithering_fragment>',
-            `
-            #include <dithering_fragment>
-            // Subtle pulse to make foliage look "alive"
-            float pulse = sin(uTime * 0.5) * 0.05 + 0.95;
-            gl_FragColor.rgb *= pulse;
+            float swayHeight = max(0.0, position.y - 0.6);
+            if (swayHeight > 0.0) {
+                float swayTime = uTime * uWindSpeed;
+                float gust = sin(swayTime * 0.35) * 0.4 + 0.6;
+                float freq1 = sin(swayTime + position.y * 0.45 + modelMatrix[3][0] * 0.18);
+                float swayX = freq1 * uWindStrength * (swayHeight * 0.06) * gust;
+                float swayZ = cos(swayTime * 0.7 + modelMatrix[3][2] * 0.2) * uWindStrength * (swayHeight * 0.04);
+                transformed.x += swayX;
+                transformed.z += swayZ;
+            }
             `
         );
     };
 
-    _treeTrunkMat.onBeforeCompile = _applyWindSway;
-
-    const _treeFoliageMats = [0x4CAF50, 0x66BB6A, 0x388E3C, 0x2E7D32].map(c => {
+    const _treeTrunkMat = new THREE.MeshPhongMaterial({ color: 0x6B4F3A, flatShading: true });
+    const _treeFoliageMats = [0x4CAF50, 0x66BB6A, 0x388E3C, 0x2E7D32].map((c) => {
+        const mat = new THREE.MeshPhongMaterial({ color: c, flatShading: true });
+        mat.onBeforeCompile = _applyWindSway;
+        return mat;
+    });
+    const _rockMats = [0x8E8E8E, 0xA0A0A0, 0x707070, 0x959595].map((c) => new THREE.MeshPhongMaterial({ color: c, flatShading: true }));
+    const _bushMats = [0x558B2F, 0x689F38, 0x7CB342, 0x33691E].map((c) => {
         const mat = new THREE.MeshPhongMaterial({ color: c, flatShading: true });
         mat.onBeforeCompile = _applyWindSway;
         return mat;
     });
 
-    // Leaf Particles
-    let leafPool;
-    function initLeafPool() {
-        const leafGeo = new THREE.PlaneGeometry(0.15, 0.15);
-        const leafMat = new THREE.MeshPhongMaterial({ color: 0x2E7D32, side: THREE.DoubleSide });
-        leafPool = {
-            count: 300,
-            mesh: new THREE.InstancedMesh(leafGeo, leafMat, 300),
-            active: new Array(300).fill(false),
-            life: new Float32Array(300),
-            positions: [],
-            velocities: [],
-            rotations: [],
-            nextIndex: 0
-        };
-        const dummy = new THREE.Matrix4(); dummy.makeScale(0, 0, 0);
-        for (let i = 0; i < 300; i++) {
-            leafPool.mesh.setMatrixAt(i, dummy);
-            leafPool.positions.push(new THREE.Vector3());
-            leafPool.velocities.push(new THREE.Vector3());
-            leafPool.rotations.push(new THREE.Vector3());
-        }
-        leafPool.mesh.instanceMatrix.needsUpdate = true;
-        leafPool.mesh.castShadow = false;
-        scene.add(leafPool.mesh);
-    }
-
-    function spawnLeaf(pos) {
-        const pool = leafPool, idx = pool.nextIndex; pool.nextIndex = (pool.nextIndex + 1) % pool.count;
-        pool.active[idx] = true; pool.life[idx] = 1.0;
-        pool.positions[idx].copy(pos);
-        pool.velocities[idx].set((Math.random() - 0.5) * 1.5, -0.5 - Math.random() * 1.0, (Math.random() - 0.5) * 1.5);
-        pool.rotations[idx].set(Math.random() * 6, Math.random() * 6, Math.random() * 6);
-    }
-
-    function updateLeaves(dt) {
-        const pool = leafPool, dummy = new THREE.Matrix4(); let anyUpdate = false;
-        const time = clock.getElapsedTime();
-        for (let i = 0; i < pool.count; i++) {
-            if (!pool.active[i]) continue; anyUpdate = true;
-            pool.life[i] -= dt * 0.3;
-            if (pool.life[i] <= 0 || pool.positions[i].y < 0.05) { pool.active[i] = false; dummy.makeScale(0, 0, 0); pool.mesh.setMatrixAt(i, dummy); continue; }
-
-            // Fluttering motion
-            pool.positions[i].x += Math.sin(time * 3 + i) * 0.05;
-            pool.positions[i].z += Math.cos(time * 2 + i) * 0.05;
-            pool.positions[i].add(pool.velocities[i].clone().multiplyScalar(dt));
-
-            pool.rotations[i].x += dt * 5;
-            pool.rotations[i].z += dt * 3;
-
-            dummy.makeRotationFromEuler(new THREE.Euler(pool.rotations[i].x, pool.rotations[i].y, pool.rotations[i].z));
-            dummy.setPosition(pool.positions[i]);
-            pool.mesh.setMatrixAt(i, dummy);
-        }
-        if (anyUpdate) pool.mesh.instanceMatrix.needsUpdate = true;
-    }
-    const _rockMats = [0x8E8E8E, 0xA0A0A0, 0x707070, 0x959595].map(c => new THREE.MeshPhongMaterial({ color: c, flatShading: true }));
-    const _bushMats = [0x558B2F, 0x689F38, 0x7CB342, 0x33691E].map(c => {
-        const mat = new THREE.MeshPhongMaterial({ color: c, flatShading: true });
-        mat.onBeforeCompile = _applyWindSway;
-        return mat;
-    });
     const _coneMat = new THREE.MeshPhongMaterial({ color: 0xFF6D00, flatShading: true });
     const _coneStripeMat = new THREE.MeshPhongMaterial({ color: 0xFFFFFF, flatShading: true });
     const _crateMat = new THREE.MeshPhongMaterial({ color: 0xBCAAA4, flatShading: true });
-    const _crateDetailMat = new THREE.MeshPhongMaterial({ color: 0x8D6E63, flatShading: true });
     const _poleMat = new THREE.MeshPhongMaterial({ color: 0x555555, flatShading: true });
-    const _lampGlowMat = new THREE.MeshBasicMaterial({ color: 0xFFEE88, transparent: true });
+    const _lampGlowMat = new THREE.MeshBasicMaterial({ color: 0xFFEE88, transparent: true, opacity: 0.2 });
+    const _lampGroundMat = new THREE.MeshBasicMaterial({
+        color: 0xFFE082,
+        transparent: true,
+        opacity: 0.0,
+        depthWrite: false,
+    });
     const _stemMat = new THREE.MeshPhongMaterial({ color: 0x4CAF50, flatShading: true });
+
+    // Wildlife & camp shared materials
+    const _deerBodyMat = new THREE.MeshPhongMaterial({ color: 0x8B5A2B, flatShading: true });
+    const _deerBellyMat = new THREE.MeshPhongMaterial({ color: 0xD2B48C, flatShading: true });
+    const _deerAntlerMat = new THREE.MeshPhongMaterial({ color: 0xDEB887, flatShading: true });
+    const _deerNoseMat = new THREE.MeshPhongMaterial({ color: 0x111111, flatShading: true });
+    const _birdMat = new THREE.MeshPhongMaterial({ color: 0x1F2937, flatShading: true });
+    const _butterflyMats = [0xFF5733, 0x33FF57, 0x3399FF, 0xF1C40F, 0xE056FD].map(
+        (c) => new THREE.MeshBasicMaterial({ color: c, side: THREE.DoubleSide })
+    );
+
     const _grassUniforms = { uCarPosition: { value: new THREE.Vector3() } };
     _stemMat.onBeforeCompile = (shader) => {
         shader.uniforms.uCarPosition = _grassUniforms.uCarPosition;
-        shader.vertexShader = `
-            uniform vec3 uCarPosition;
-        ` + shader.vertexShader;
+        shader.vertexShader = `uniform vec3 uCarPosition;\n` + shader.vertexShader;
         shader.vertexShader = shader.vertexShader.replace(
             '#include <begin_vertex>',
             `
@@ -299,99 +268,206 @@
         );
     };
 
+    // Cached unit geometries (eliminates memory leaks & geometry creation stalls)
+    const _geo = {
+        trunk: new THREE.CylinderGeometry(0.14, 0.22, 1.0, 7),
+        pineCone: new THREE.ConeGeometry(1.0, 1.0, 8),
+        oakBlob: new THREE.IcosahedronGeometry(1.0, 0),
+        poplarSeg: new THREE.CylinderGeometry(0.8, 1.0, 1.0, 7),
+        rock: new THREE.DodecahedronGeometry(1.0, 0),
+        bush: new THREE.IcosahedronGeometry(1.0, 0),
+        pole: new THREE.CylinderGeometry(0.06, 0.10, 4.5, 6),
+        lampArm: new THREE.BoxGeometry(0.05, 0.05, 1.0),
+        lampBulb: new THREE.BoxGeometry(0.3, 0.12, 0.3),
+        lampPool: new THREE.CircleGeometry(4.2, 16),
+        deerBody: new THREE.BoxGeometry(0.5, 0.6, 1.2),
+        deerBelly: new THREE.BoxGeometry(0.48, 0.2, 1.1),
+        deerNeck: new THREE.BoxGeometry(0.3, 0.7, 0.3),
+        deerHead: new THREE.BoxGeometry(0.35, 0.4, 0.6),
+        deerSnout: new THREE.BoxGeometry(0.25, 0.2, 0.4),
+        deerNose: new THREE.BoxGeometry(0.1, 0.1, 0.1),
+        deerEar: new THREE.BoxGeometry(0.1, 0.25, 0.1),
+        deerAntlerMain: new THREE.BoxGeometry(0.05, 0.6, 0.05),
+        deerAntlerBranch: new THREE.BoxGeometry(0.04, 0.3, 0.04),
+        deerLeg: new THREE.BoxGeometry(0.15, 0.8, 0.15),
+        deerTail: new THREE.BoxGeometry(0.15, 0.25, 0.15),
+        birdBody: new THREE.ConeGeometry(0.1, 0.4, 4),
+        birdWing: new THREE.BoxGeometry(0.5, 0.02, 0.15),
+        butterflyWing: new THREE.PlaneGeometry(0.22, 0.22),
+    };
+    _geo.lampPool.rotateX(-Math.PI / 2);
+    _geo.birdBody.rotateX(Math.PI / 2);
+    _geo.butterflyWing.rotateX(Math.PI / 2);
+
+    // ─── LEAF POOL ────────────────────────────────────────────────────────────
+    let leafPool;
+    function initLeafPool() {
+        const leafGeo = new THREE.PlaneGeometry(0.16, 0.16);
+        const leafMat = new THREE.MeshPhongMaterial({ color: 0x2E7D32, side: THREE.DoubleSide });
+        const count = CFG.LEAF_COUNT;
+        leafPool = {
+            count,
+            mesh: new THREE.InstancedMesh(leafGeo, leafMat, count),
+            active: new Uint8Array(count),
+            life: new Float32Array(count),
+            px: new Float32Array(count),
+            py: new Float32Array(count),
+            pz: new Float32Array(count),
+            vx: new Float32Array(count),
+            vy: new Float32Array(count),
+            vz: new Float32Array(count),
+            rx: new Float32Array(count),
+            ry: new Float32Array(count),
+            rz: new Float32Array(count),
+            nextIndex: 0,
+        };
+        _m4.makeScale(0, 0, 0);
+        for (let i = 0; i < count; i++) {
+            leafPool.mesh.setMatrixAt(i, _m4);
+        }
+        leafPool.mesh.instanceMatrix.needsUpdate = true;
+        leafPool.mesh.castShadow = false;
+        leafPool.mesh.frustumCulled = false;
+        scene.add(leafPool.mesh);
+    }
+
+    function spawnLeaf(x, y, z) {
+        const pool = leafPool;
+        const idx = pool.nextIndex;
+        pool.nextIndex = (pool.nextIndex + 1) % pool.count;
+        pool.active[idx] = 1;
+        pool.life[idx] = 1.0;
+        pool.px[idx] = x;
+        pool.py[idx] = y;
+        pool.pz[idx] = z;
+        pool.vx[idx] = (Math.random() - 0.5) * 1.4;
+        pool.vy[idx] = -0.6 - Math.random() * 0.9;
+        pool.vz[idx] = (Math.random() - 0.5) * 1.4;
+        pool.rx[idx] = Math.random() * 6;
+        pool.ry[idx] = Math.random() * 6;
+        pool.rz[idx] = Math.random() * 6;
+    }
+
+    function updateLeaves(dt, time) {
+        const pool = leafPool;
+        let anyUpdate = false;
+        for (let i = 0; i < pool.count; i++) {
+            if (!pool.active[i]) continue;
+            anyUpdate = true;
+            pool.life[i] -= dt * 0.35;
+            if (pool.life[i] <= 0 || pool.py[i] < 0.05) {
+                pool.active[i] = 0;
+                _m4.makeScale(0, 0, 0);
+                pool.mesh.setMatrixAt(i, _m4);
+                continue;
+            }
+            pool.px[i] += Math.sin(time * 3 + i) * dt * 0.9 + pool.vx[i] * dt;
+            pool.py[i] += pool.vy[i] * dt;
+            pool.pz[i] += Math.cos(time * 2 + i) * dt * 0.9 + pool.vz[i] * dt;
+            pool.rx[i] += dt * 4.5;
+            pool.rz[i] += dt * 2.8;
+
+            _euler.set(pool.rx[i], pool.ry[i], pool.rz[i]);
+            _quat.setFromEuler(_euler);
+            _v3A.set(pool.px[i], pool.py[i], pool.pz[i]);
+            _scaleV.set(1, 1, 1);
+            _m4.compose(_v3A, _quat, _scaleV);
+            pool.mesh.setMatrixAt(i, _m4);
+        }
+        if (anyUpdate) pool.mesh.instanceMatrix.needsUpdate = true;
+    }
+
     let accumulator = 0;
     let gameStarted = false;
     let gameLoopStarted = false;
 
-    // Expose a function to fully activate the game loop when UI is done
     window.start3DGame = function () {
         if (gameLoopStarted) return;
         gameLoopStarted = true;
         gameStarted = true;
-
-        // Initialize audio system (requires user interaction)
         initAudio();
-
-        // Simulate filling the loading bar before fading
         const bar = document.getElementById('loading-progress');
         if (bar) bar.style.width = '100%';
+        const hud = document.getElementById('game-hud-telemetry');
+        if (hud) hud.style.display = 'flex';
+        sendMessageToFlutter({ type: 'gameStarted' });
+        syncScoreToDB(true);
     };
-    // World object tracking
+
     const worldObjects = new Map();
-    const seededRng = mulberry32(42);
-
-    // Atmosphere
-    let clouds = [];
-    let sunMesh, starField;
-
-    // Road
     const roadPoints = [];
     const roadMeshes = new Map();
     let roadAngle = 0;
     let lastClosestRoadIdx = 0;
-    let roadBuiltIndex = 0;
 
-    // ─── SEEDED RNG ────────────────────────────────────────────────────────────
     function mulberry32(a) {
         return function () {
-            a |= 0; a = a + 0x6D2B79F5 | 0;
-            var t = Math.imul(a ^ a >>> 15, 1 | a);
-            t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
-            return ((t ^ t >>> 14) >>> 0) / 4294967296;
+            a |= 0;
+            a = (a + 0x6D2B79F5) | 0;
+            let t = Math.imul(a ^ (a >>> 15), 1 | a);
+            t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+            return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
         };
     }
 
     function cellRng(cx, cz) {
-        // Deterministic RNG per cell so objects are consistent
-        const seed = cx * 73856093 ^ cz * 19349663;
+        const seed = (cx * 73856093) ^ (cz * 19349663);
         return mulberry32(seed);
     }
 
     // ─── INIT ──────────────────────────────────────────────────────────────────
     function init() {
         const canvas = document.getElementById('game-canvas');
-        renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false, powerPreference: 'high-performance' });
-        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+        renderer = new THREE.WebGLRenderer({
+            canvas,
+            antialias: true,
+            alpha: false,
+            powerPreference: 'high-performance',
+        });
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
         renderer.setSize(window.innerWidth, window.innerHeight);
         renderer.setClearColor(CFG.BG_COLOR);
         renderer.shadowMap.enabled = true;
         renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
         scene = new THREE.Scene();
-        scene.fog = new THREE.FogExp2(CFG.BG_COLOR, 0.012);
+        scene.fog = new THREE.FogExp2(CFG.BG_COLOR, 0.011);
 
         clock = new THREE.Clock();
 
-        // Orthographic isometric camera
         const aspect = window.innerWidth / window.innerHeight;
         const frustum = 20;
         camera = new THREE.OrthographicCamera(
-            -frustum * aspect, frustum * aspect,
-            frustum, -frustum, 0.1, 300
+            -frustum * aspect,
+            frustum * aspect,
+            frustum,
+            -frustum,
+            0.1,
+            260
         );
         camera.position.copy(CFG.CAM_OFFSET);
         camera.lookAt(0, 0, 0);
 
-        // Lights
         ambientLight = new THREE.AmbientLight(0xffffff, 0.75);
         scene.add(ambientLight);
+
+        // Tight 1024x1024 texel-snapped directional shadow map (crisp + 4x faster GPU pass)
         dirLight = new THREE.DirectionalLight(0xffffff, 0.85);
         dirLight.position.set(20, 40, 20);
         dirLight.castShadow = true;
-        dirLight.shadow.mapSize.width = 2048; // 2K shadow resolution
-        dirLight.shadow.mapSize.height = 2048; // 2K shadow resolution
-        dirLight.shadow.camera.left = -50;
-        dirLight.shadow.camera.right = 50;
-        dirLight.shadow.camera.top = 50;
-        dirLight.shadow.camera.bottom = -50;
-        dirLight.shadow.camera.near = 0.5;
-        dirLight.shadow.camera.far = 150;
-        dirLight.shadow.bias = -0.0003;
-        dirLight.shadow.radius = 2.5; // Crisper, high-quality soft shadows
+        dirLight.shadow.mapSize.set(1024, 1024);
+        dirLight.shadow.camera.left = -34;
+        dirLight.shadow.camera.right = 34;
+        dirLight.shadow.camera.top = 34;
+        dirLight.shadow.camera.bottom = -34;
+        dirLight.shadow.camera.near = 1;
+        dirLight.shadow.camera.far = 130;
+        dirLight.shadow.bias = -0.0005;
+        dirLight.shadow.radius = 2.0;
         scene.add(dirLight);
+        scene.add(dirLight.target);
 
-        // Subtle hemisphere light for ground tint
-        hemiLight = new THREE.HemisphereLight(0x88bbff, 0x3366cc, 0.3);
+        hemiLight = new THREE.HemisphereLight(0x88bbff, 0x3366cc, 0.35);
         scene.add(hemiLight);
 
         createGround();
@@ -405,33 +481,35 @@
         initHandTracking();
         initMobileControl();
 
-        // Ensure UI defaults to mobile control
-        setControlMode('mobile');
+        // Set mobile UI tab active WITHOUT prematurely starting gameplay before Sign In
+        setControlMode('mobile', true);
+
+        // Load initial live leaderboard & active count immediately
+        if (window.refreshLeaderboard) window.refreshLeaderboard();
 
         window.addEventListener('resize', onResize);
-
-        // Start rendering the background immediately
         animate();
 
-        // Fast startup: show Sign In immediately (no artificial 5s delay)
         requestAnimationFrame(() => {
             const bar = document.getElementById('loading-progress');
             if (bar) bar.style.width = '100%';
             const ui = document.getElementById('onboarding-ui');
             const alreadyDismissed = ui && ui.dataset.started === '1';
-            if (!alreadyDismissed && !gameLoopStarted && typeof switchScreen === 'function') {
+            if (alreadyDismissed && !gameLoopStarted) {
+                window.start3DGame();
+            } else if (!alreadyDismissed && !gameLoopStarted && typeof switchScreen === 'function') {
                 setTimeout(() => {
                     if (!gameLoopStarted && (!ui || ui.dataset.started !== '1')) {
                         switchScreen('screen-signin');
                     }
-                }, 220);
+                }, 180);
             }
         });
     }
 
     // ─── GROUND ────────────────────────────────────────────────────────────────
     function createGround() {
-        const geo = new THREE.PlaneGeometry(600, 600);
+        const geo = new THREE.PlaneGeometry(500, 500);
         const mat = new THREE.MeshPhongMaterial({ color: CFG.GROUND_COLOR, flatShading: true });
         groundMesh = new THREE.Mesh(geo, mat);
         groundMesh.rotation.x = -Math.PI / 2;
@@ -439,26 +517,30 @@
         groundMesh.receiveShadow = true;
         scene.add(groundMesh);
 
-        const gridGeo = new THREE.PlaneGeometry(600, 600, 40, 40);
+        const gridGeo = new THREE.PlaneGeometry(500, 500, 30, 30);
         const gridMat = new THREE.MeshBasicMaterial({
-            color: CFG.GROUND_GRID, wireframe: true, transparent: true, opacity: 0.08,
+            color: CFG.GROUND_GRID,
+            wireframe: true,
+            transparent: true,
+            opacity: 0.08,
         });
         gridMesh = new THREE.Mesh(gridGeo, gridMat);
         gridMesh.rotation.x = -Math.PI / 2;
         gridMesh.position.y = -0.01;
-        // scene.add(gridMesh); // GRID REMOVED PER USER REQUEST
     }
 
-    // ─── TESLA MODEL Y ──────────────────────────────────────────────────────────
+    // ─── TESLA MODEL Y (WITH STEERABLE FRONT WHEELS & INDEPENDENT SUSPENSION) ──
     function createTeslaModelY() {
         carGroup = new THREE.Group();
+        carBodyGroup = new THREE.Group();
+        carGroup.add(carBodyGroup);
+
         const bodyMat = new THREE.MeshPhongMaterial({ color: CFG.BODY_COLOR, flatShading: true });
         const glassMat = new THREE.MeshPhongMaterial({ color: CFG.GLASS_COLOR, flatShading: true, transparent: true, opacity: 0.85 });
         const tireMat = new THREE.MeshPhongMaterial({ color: CFG.TIRE_COLOR, flatShading: true });
         const darkMat = new THREE.MeshPhongMaterial({ color: 0x333333, flatShading: true });
         const chromeMat = new THREE.MeshPhongMaterial({ color: 0xAAAAAA, flatShading: true });
 
-        // === MAIN BODY (lower) — Taller, crossover/SUV proportions ===
         const bodyShape = new THREE.Shape();
         bodyShape.moveTo(-1.0, 0);
         bodyShape.lineTo(-1.0, 0.55);
@@ -468,197 +550,166 @@
         bodyShape.lineTo(1.0, 0);
         bodyShape.lineTo(-1.0, 0);
 
-        const bodyExtrudeSettings = { depth: 4.4, bevelEnabled: true, bevelThickness: 0.05, bevelSize: 0.05, bevelSegments: 1 };
-        const bodyGeo = new THREE.ExtrudeGeometry(bodyShape, bodyExtrudeSettings);
+        const bodyGeo = new THREE.ExtrudeGeometry(bodyShape, {
+            depth: 4.4,
+            bevelEnabled: true,
+            bevelThickness: 0.05,
+            bevelSize: 0.05,
+            bevelSegments: 1,
+        });
         const body = new THREE.Mesh(bodyGeo, bodyMat);
-        body.position.set(0, 0.22, -2.2); // Sits slightly higher
-        carGroup.add(body);
+        body.position.set(0, 0.22, -2.2);
+        carBodyGroup.add(body);
 
-        // === FRONT HOOD & FASCIA (Aero, grille-less EV) ===
-        const hoodGeo = new THREE.BoxGeometry(1.85, 0.25, 0.8);
-        const hood = new THREE.Mesh(hoodGeo, bodyMat);
+        const hood = new THREE.Mesh(new THREE.BoxGeometry(1.85, 0.25, 0.8), bodyMat);
         hood.position.set(0, 0.70, 1.8);
         hood.rotation.x = 0.25;
-        carGroup.add(hood);
+        carBodyGroup.add(hood);
 
-        // Smooth nose (no large grille)
-        const frontBumperGeo = new THREE.BoxGeometry(1.9, 0.40, 0.3);
-        const frontBumper = new THREE.Mesh(frontBumperGeo, bodyMat);
+        const frontBumper = new THREE.Mesh(new THREE.BoxGeometry(1.9, 0.40, 0.3), bodyMat);
         frontBumper.position.set(0, 0.45, 2.15);
-        carGroup.add(frontBumper);
+        carBodyGroup.add(frontBumper);
 
-        // Lower intake (small cooling slit for battery)
-        const intakeGeo = new THREE.BoxGeometry(1.4, 0.12, 0.1);
-        const intake = new THREE.Mesh(intakeGeo, darkMat);
+        const intake = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.12, 0.1), darkMat);
         intake.position.set(0, 0.30, 2.26);
-        carGroup.add(intake);
+        carBodyGroup.add(intake);
 
-        // === CABIN (Model Y tall greenhouse & continuous glass roof) ===
-        // Note: Using ExtrudeGeometry for cabin/windows creates a more complex defined shape 
-        // but to keep it simple and high-poly, we use slight bevel on boxes or cylinders where applicable.
-        const cabinGeo = new THREE.BoxGeometry(1.5, 0.65, 1.8, 4, 4, 4);
-        const cabin = new THREE.Mesh(cabinGeo, bodyMat);
+        const cabin = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.65, 1.8, 2, 2, 2), bodyMat);
         cabin.position.set(0, 1.10, -0.2);
-        carGroup.add(cabin);
+        carBodyGroup.add(cabin);
 
-        // Panoramic roof (dark glass stretching across)
-        const roofGlassGeo = new THREE.BoxGeometry(1.3, 0.05, 1.7, 2, 1, 2);
-        const roofGlass = new THREE.Mesh(roofGlassGeo, glassMat);
+        const roofGlass = new THREE.Mesh(new THREE.BoxGeometry(1.3, 0.05, 1.7), glassMat);
         roofGlass.position.set(0, 1.43, -0.2);
-        carGroup.add(roofGlass);
+        carBodyGroup.add(roofGlass);
 
-        // Fastback rear hatch slope
-        const hatchSlopeGeo = new THREE.BoxGeometry(1.45, 0.45, 1.1, 4, 2, 4);
-        const hatchSlope = new THREE.Mesh(hatchSlopeGeo, bodyMat);
+        const hatchSlope = new THREE.Mesh(new THREE.BoxGeometry(1.45, 0.45, 1.1), bodyMat);
         hatchSlope.position.set(0, 0.95, -1.3);
         hatchSlope.rotation.x = 0.45;
-        carGroup.add(hatchSlope);
+        carBodyGroup.add(hatchSlope);
 
-        // Minor ducktail spoiler molded into hatch
-        const tailWingGeo = new THREE.BoxGeometry(1.5, 0.1, 0.3, 2, 1, 2);
-        const tailWing = new THREE.Mesh(tailWingGeo, bodyMat);
+        const tailWing = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.1, 0.3), bodyMat);
         tailWing.position.set(0, 0.85, -1.85);
         tailWing.rotation.x = -0.1;
-        carGroup.add(tailWing);
+        carBodyGroup.add(tailWing);
 
-        // === REAR SECTION (Tall, bulbous hatch) ===
-        const rearGeo = new THREE.BoxGeometry(1.95, 0.65, 0.8, 4, 2, 4);
-        const rear = new THREE.Mesh(rearGeo, bodyMat);
+        const rear = new THREE.Mesh(new THREE.BoxGeometry(1.95, 0.65, 0.8), bodyMat);
         rear.position.set(0, 0.55, -1.9);
-        carGroup.add(rear);
+        carBodyGroup.add(rear);
 
-        const rearBumperGeo = new THREE.BoxGeometry(1.9, 0.35, 0.2, 4, 2, 2);
-        const rearBumper = new THREE.Mesh(rearBumperGeo, darkMat);
+        const rearBumper = new THREE.Mesh(new THREE.BoxGeometry(1.9, 0.35, 0.2), darkMat);
         rearBumper.position.set(0, 0.35, -2.25);
-        carGroup.add(rearBumper);
+        carBodyGroup.add(rearBumper);
 
-        // NO EXHAUST PIPES - EV Feature
-
-        // === WINDSHIELD & WINDOWS ===
-        const wsGeo = new THREE.BoxGeometry(1.45, 0.50, 0.06, 2, 2, 1);
-        const ws = new THREE.Mesh(wsGeo, glassMat);
+        const ws = new THREE.Mesh(new THREE.BoxGeometry(1.45, 0.50, 0.06), glassMat);
         ws.position.set(0, 1.05, 0.75);
         ws.rotation.x = -0.4;
-        carGroup.add(ws);
+        carBodyGroup.add(ws);
 
-        // Heavy sloped hatch window
-        const rwGeo = new THREE.BoxGeometry(1.30, 0.55, 0.06, 2, 2, 1);
-        const rw = new THREE.Mesh(rwGeo, glassMat);
+        const rw = new THREE.Mesh(new THREE.BoxGeometry(1.30, 0.55, 0.06), glassMat);
         rw.position.set(0, 1.05, -1.15);
         rw.rotation.x = 0.55;
-        carGroup.add(rw);
+        carBodyGroup.add(rw);
 
-        // Side windows
+        const swGeo = new THREE.BoxGeometry(0.06, 0.45, 1.6);
+        const mirrorGeo = new THREE.BoxGeometry(0.15, 0.10, 0.15);
+        const ffGeo = new THREE.BoxGeometry(0.15, 0.40, 1.2);
+        const rfGeo = new THREE.BoxGeometry(0.15, 0.45, 1.2);
+        const handleGeo = new THREE.BoxGeometry(0.02, 0.05, 0.20);
+        const hlGeo = new THREE.BoxGeometry(0.30, 0.12, 0.45);
+        const hlMat = new THREE.MeshBasicMaterial({ color: 0xFFFFFF });
+        const tlGeo = new THREE.BoxGeometry(0.50, 0.15, 0.10);
+
         for (let s = -1; s <= 1; s += 2) {
-            const swGeo = new THREE.BoxGeometry(0.06, 0.45, 1.6, 1, 2, 2);
             const sw = new THREE.Mesh(swGeo, glassMat);
             sw.position.set(s * 0.75, 1.05, -0.2);
-            carGroup.add(sw);
-        }
+            carBodyGroup.add(sw);
 
-        // Side mirrors (sleeker)
-        for (let s = -1; s <= 1; s += 2) {
-            const mirrorGeo = new THREE.BoxGeometry(0.15, 0.10, 0.15, 2, 2, 2);
             const mirror = new THREE.Mesh(mirrorGeo, bodyMat);
             mirror.position.set(s * 0.85, 0.95, 0.5);
-            carGroup.add(mirror);
-        }
+            carBodyGroup.add(mirror);
 
-        // === FENDERS (Smooth, subtle arches) ===
-        for (let s = -1; s <= 1; s += 2) {
-            const ffGeo = new THREE.BoxGeometry(0.15, 0.40, 1.2, 2, 2, 2);
             const ff = new THREE.Mesh(ffGeo, bodyMat);
             ff.position.set(s * 0.98, 0.48, 1.1);
-            carGroup.add(ff);
+            carBodyGroup.add(ff);
 
-            const rfGeo = new THREE.BoxGeometry(0.15, 0.45, 1.2, 2, 2, 2);
             const rf = new THREE.Mesh(rfGeo, bodyMat);
             rf.position.set(s * 0.98, 0.50, -1.4);
-            carGroup.add(rf);
-        }
+            carBodyGroup.add(rf);
 
-        // === WHEELS (Larger SUV tires, moderate poly count for performance) ===
-        const wheelGeo = new THREE.CylinderGeometry(0.35, 0.35, 0.25, 16);
-        const rimGeo = new THREE.CylinderGeometry(0.24, 0.24, 0.26, 8);
-        const rimMat = new THREE.MeshPhongMaterial({ color: 0x888888, flatShading: true }); // Uberturbine style dark grey
-
-        const wheelPositions = [
-            { x: -1.0, y: 0.35, z: 1.4 },
-            { x: 1.0, y: 0.35, z: 1.4 },
-            { x: -1.0, y: 0.35, z: -1.4 },
-            { x: 1.0, y: 0.35, z: -1.4 },
-        ];
-        wheelPositions.forEach((pos) => {
-            const wGroup = new THREE.Group();
-            const w = new THREE.Mesh(wheelGeo, tireMat);
-            w.rotation.z = Math.PI / 2;
-            wGroup.add(w);
-            const rim = new THREE.Mesh(rimGeo, rimMat);
-            rim.rotation.z = Math.PI / 2;
-            wGroup.add(rim);
-            wGroup.position.set(pos.x, pos.y, pos.z);
-            carGroup.add(wGroup);
-            wheels.push(wGroup);
-        });
-
-        // === HEADLIGHTS (Swept back LEDs) ===
-        for (let s = -1; s <= 1; s += 2) {
-            // LED Light strip housing
-            const hlGeo = new THREE.BoxGeometry(0.30, 0.12, 0.45, 2, 2, 2);
-            const hlMat = new THREE.MeshBasicMaterial({ color: 0xFFFFFF }); // Bright white LED
             const hl = new THREE.Mesh(hlGeo, hlMat);
             hl.position.set(s * 0.8, 0.72, 2.10);
             hl.rotation.y = s * 0.2;
             hl.rotation.x = 0.2;
-            carGroup.add(hl);
-        }
+            carBodyGroup.add(hl);
 
-        // Headlight PointLights (actual illumination)
-        headlightL = new THREE.PointLight(0xFFFFFF, 3.5, 35, 2); // Boosted range and intensity
-        headlightL.position.set(-0.8, 0.72, 3.0);
-        carGroup.add(headlightL);
-
-        headlightR = new THREE.PointLight(0xFFFFFF, 3.5, 35, 2); // Boosted range and intensity
-        headlightR.position.set(0.8, 0.72, 3.0);
-        carGroup.add(headlightR);
-
-        // Headlight glow sprites
-        const glowTexture = createGlowTexture();
-        const glowMatL = new THREE.SpriteMaterial({ map: glowTexture, color: 0xFFFFFF, transparent: true, opacity: 0.9, blending: THREE.AdditiveBlending });
-        headlightGlowL = new THREE.Sprite(glowMatL);
-        headlightGlowL.scale.set(5.0, 5.0, 1); // Bigger glow
-        headlightGlowL.position.set(-0.8, 0.72, 2.5);
-        carGroup.add(headlightGlowL);
-
-        const glowMatR = new THREE.SpriteMaterial({ map: glowTexture, color: 0xFFFFFF, transparent: true, opacity: 0.9, blending: THREE.AdditiveBlending });
-        headlightGlowR = new THREE.Sprite(glowMatR);
-        headlightGlowR.scale.set(5.0, 5.0, 1); // Bigger glow
-        headlightGlowR.position.set(0.8, 0.72, 2.5);
-        carGroup.add(headlightGlowR);
-
-        // === TAILLIGHTS (Sharp, wrap-around) ===
-        for (let s = -1; s <= 1; s += 2) {
-            const tlGeo = new THREE.BoxGeometry(0.50, 0.15, 0.10, 2, 2, 1);
-            const tlMat = new THREE.MeshBasicMaterial({ color: 0xFF1111 });
+            const tlMat = new THREE.MeshBasicMaterial({ color: 0xCC1111 });
+            tailLightMats.push(tlMat);
             const tl = new THREE.Mesh(tlGeo, tlMat);
             tl.position.set(s * 0.75, 0.75, -2.25);
             tl.rotation.y = s * -0.15;
-            carGroup.add(tl);
+            carBodyGroup.add(tl);
+
+            const h1 = new THREE.Mesh(handleGeo, chromeMat);
+            h1.position.set(s * 1.01, 0.70, 0.2);
+            carBodyGroup.add(h1);
+            const h2 = new THREE.Mesh(handleGeo, chromeMat);
+            h2.position.set(s * 1.01, 0.70, -0.6);
+            carBodyGroup.add(h2);
         }
 
-        // Flush door handles (Model Y style)
-        for (let s = -1; s <= 1; s += 2) {
-            const handleGeo = new THREE.BoxGeometry(0.02, 0.05, 0.20, 1, 1, 2);
-            const handle1 = new THREE.Mesh(handleGeo, chromeMat);
-            handle1.position.set(s * 1.01, 0.70, 0.2);
-            carGroup.add(handle1);
+        // Wheels stay grounded inside carGroup while front wheels steer on pivots
+        const wheelGeo = new THREE.CylinderGeometry(0.35, 0.35, 0.25, 14);
+        const rimGeo = new THREE.CylinderGeometry(0.24, 0.24, 0.26, 8);
+        const rimMat = new THREE.MeshPhongMaterial({ color: 0x888888, flatShading: true });
 
-            const handle2 = new THREE.Mesh(handleGeo, chromeMat);
-            handle2.position.set(s * 1.01, 0.70, -0.6);
-            carGroup.add(handle2);
-        }
+        const wheelPositions = [
+            { x: -1.0, y: 0.35, z: 1.4, front: true },
+            { x: 1.0, y: 0.35, z: 1.4, front: true },
+            { x: -1.0, y: 0.35, z: -1.4, front: false },
+            { x: 1.0, y: 0.35, z: -1.4, front: false },
+        ];
+        wheelPositions.forEach((pos) => {
+            const pivot = new THREE.Group();
+            pivot.position.set(pos.x, pos.y, pos.z);
 
-        carGroup.traverse(c => {
+            const spinGroup = new THREE.Group();
+            const w = new THREE.Mesh(wheelGeo, tireMat);
+            w.rotation.z = Math.PI / 2;
+            spinGroup.add(w);
+            const rim = new THREE.Mesh(rimGeo, rimMat);
+            rim.rotation.z = Math.PI / 2;
+            spinGroup.add(rim);
+
+            pivot.add(spinGroup);
+            carGroup.add(pivot);
+            wheels.push(spinGroup);
+            if (pos.front) frontWheelPivots.push(pivot);
+        });
+
+        headlightL = new THREE.PointLight(0xFFFFFF, 0, 35, 2);
+        headlightL.position.set(-0.8, 0.72, 3.0);
+        carBodyGroup.add(headlightL);
+
+        headlightR = new THREE.PointLight(0xFFFFFF, 0, 35, 2);
+        headlightR.position.set(0.8, 0.72, 3.0);
+        carBodyGroup.add(headlightR);
+
+        const glowTexture = createGlowTexture();
+        headlightGlowL = new THREE.Sprite(
+            new THREE.SpriteMaterial({ map: glowTexture, color: 0xFFFFFF, transparent: true, opacity: 0.9, blending: THREE.AdditiveBlending })
+        );
+        headlightGlowL.scale.set(0.001, 0.001, 1);
+        headlightGlowL.position.set(-0.8, 0.72, 2.5);
+        carBodyGroup.add(headlightGlowL);
+
+        headlightGlowR = new THREE.Sprite(
+            new THREE.SpriteMaterial({ map: glowTexture, color: 0xFFFFFF, transparent: true, opacity: 0.9, blending: THREE.AdditiveBlending })
+        );
+        headlightGlowR.scale.set(0.001, 0.001, 1);
+        headlightGlowR.position.set(0.8, 0.72, 2.5);
+        carBodyGroup.add(headlightGlowR);
+
+        carGroup.traverse((c) => {
             if (c.isMesh) {
                 c.castShadow = true;
                 c.receiveShadow = true;
@@ -668,7 +719,6 @@
         scene.add(carGroup);
     }
 
-    // Create a radial gradient texture for headlight glow
     function createGlowTexture() {
         const size = 64;
         const canvas = document.createElement('canvas');
@@ -681,132 +731,115 @@
         gradient.addColorStop(1, 'rgba(255, 245, 208, 0.0)');
         ctx.fillStyle = gradient;
         ctx.fillRect(0, 0, size, size);
-        const tex = new THREE.CanvasTexture(canvas);
-        return tex;
+        return new THREE.CanvasTexture(canvas);
     }
 
     // ─── ATMOSPHERE ──────────────────────────────────────────────────────────
+    let sunCoreMesh = null;
     function createAtmosphere() {
-        // Sun
         const sunGlowTex = createGlowTexture();
-        const sunMat = new THREE.SpriteMaterial({ map: sunGlowTex, color: 0xFFFF88, transparent: true, opacity: 0.9, blending: THREE.AdditiveBlending });
+        const sunMat = new THREE.SpriteMaterial({
+            map: sunGlowTex,
+            color: 0xFFFF88,
+            transparent: true,
+            opacity: 0.9,
+            blending: THREE.AdditiveBlending,
+        });
         sunMesh = new THREE.Sprite(sunMat);
-        sunMesh.scale.set(8, 8, 1);
+        sunMesh.scale.set(16, 16, 1);
         sunMesh.position.set(60, 55, -40);
         scene.add(sunMesh);
-        // Sun core
-        const sunCoreGeo = new THREE.CircleGeometry(24, 32);
-        const sunCoreMat = new THREE.MeshBasicMaterial({ color: 0xFFF9D0 });
-        const sunCore = new THREE.Mesh(sunCoreGeo, sunCoreMat);
-        sunCore.position.copy(sunMesh.position);
-        scene.add(sunCore);
-        // Stars
+
+        sunCoreMesh = new THREE.Sprite(
+            new THREE.SpriteMaterial({ map: sunGlowTex, color: 0xFFF9D0, transparent: true, opacity: 0.95 })
+        );
+        sunCoreMesh.scale.set(7, 7, 1);
+        sunCoreMesh.position.copy(sunMesh.position);
+        scene.add(sunCoreMesh);
+
         const starGeo = new THREE.BufferGeometry();
         const starPositions = [];
         for (let i = 0; i < 80; i++) {
             starPositions.push((Math.random() - 0.5) * 200, 35 + Math.random() * 30, (Math.random() - 0.5) * 200);
         }
         starGeo.setAttribute('position', new THREE.Float32BufferAttribute(starPositions, 3));
-        starField = new THREE.Points(starGeo, new THREE.PointsMaterial({ color: 0xFFFFFF, size: 0.25, transparent: true, opacity: 0.35 }));
+        starField = new THREE.Points(
+            starGeo,
+            new THREE.PointsMaterial({ color: 0xFFFFFF, size: 0.3, transparent: true, opacity: 0.0 })
+        );
         scene.add(starField);
     }
 
-    function createCloud() {
-        const group = new THREE.Group();
-        const cloudMat = new THREE.MeshBasicMaterial({ color: 0xFFFFFF, transparent: true, opacity: 0.55 });
-        const puffCount = 3 + Math.floor(Math.random() * 2);
-        for (let i = 0; i < puffCount; i++) {
-            const r = 1.5 + Math.random() * 2.0;
-            const puff = new THREE.Mesh(new THREE.SphereGeometry(r, 4, 3), cloudMat);
-            puff.position.set((Math.random() - 0.5) * 4, (Math.random() - 0.3) * 1.2, (Math.random() - 0.5) * 3);
-            puff.scale.y = 0.4 + Math.random() * 0.3;
-            group.add(puff);
-        }
-        const s = 0.6 + Math.random() * 0.6;
-        group.scale.set(s, s * 0.5, s);
-        return group;
-    }
-
-    function updateAtmosphere(dt) {
-        sunMesh.position.x = vehicle.pos.x + 60;
-        sunMesh.position.z = vehicle.pos.z - 40;
-
-        // Sink the sun as night approaches
-        sunMesh.position.y = 55 - (dayNightRatio * 80);
+    function updateAtmosphere(time) {
+        const sunX = vehicle.renderPos.x + 60;
+        const sunY = 55 - dayNightRatio * 80;
+        const sunZ = vehicle.renderPos.z - 40;
+        sunMesh.position.set(sunX, sunY, sunZ);
         sunMesh.material.opacity = (1.0 - dayNightRatio) * 0.9;
+        if (sunCoreMesh) {
+            sunCoreMesh.position.set(sunX, sunY, sunZ);
+            sunCoreMesh.material.opacity = (1.0 - dayNightRatio) * 0.95;
+        }
 
         if (starField) {
-            starField.position.x = vehicle.pos.x;
-            starField.position.z = vehicle.pos.z;
-            starField.material.opacity = dayNightRatio * (0.4 + Math.sin(clock.getElapsedTime() * 0.5) * 0.2);
+            starField.position.set(vehicle.renderPos.x, 0, vehicle.renderPos.z);
+            starField.material.opacity = dayNightRatio * (0.4 + Math.sin(time * 0.5) * 0.2);
         }
 
-        // Interpolate Global Colors based on Day/Night
-        let targetSky, currentLight, currentHemi;
-
+        // Zero-allocation color interpolation
         if (cyclePhase < 0.4) {
-            targetSky = DAY_SKY.clone();
-            currentLight = DAY_LIGHT.clone();
-            currentHemi = DAY_HEMI_SKY.clone();
+            _skyCol.copy(DAY_SKY);
+            _lightCol.copy(DAY_LIGHT);
+            _hemiCol.copy(DAY_HEMI_SKY);
         } else if (cyclePhase < 0.45) {
-            let t = (cyclePhase - 0.4) / 0.05;
-            targetSky = DAY_SKY.clone().lerp(SUNSET_SKY, t);
-            currentLight = DAY_LIGHT.clone().lerp(SUNSET_LIGHT, t);
-            currentHemi = DAY_HEMI_SKY.clone().lerp(SUNSET_HEMI_SKY, t);
+            const t = (cyclePhase - 0.4) / 0.05;
+            _skyCol.copy(DAY_SKY).lerp(SUNSET_SKY, t);
+            _lightCol.copy(DAY_LIGHT).lerp(SUNSET_LIGHT, t);
+            _hemiCol.copy(DAY_HEMI_SKY).lerp(SUNSET_HEMI_SKY, t);
         } else if (cyclePhase < 0.5) {
-            let t = (cyclePhase - 0.45) / 0.05;
-            targetSky = SUNSET_SKY.clone().lerp(NIGHT_SKY, t);
-            currentLight = SUNSET_LIGHT.clone().lerp(NIGHT_LIGHT, t);
-            currentHemi = SUNSET_HEMI_SKY.clone().lerp(NIGHT_HEMI_SKY, t);
+            const t = (cyclePhase - 0.45) / 0.05;
+            _skyCol.copy(SUNSET_SKY).lerp(NIGHT_SKY, t);
+            _lightCol.copy(SUNSET_LIGHT).lerp(NIGHT_LIGHT, t);
+            _hemiCol.copy(SUNSET_HEMI_SKY).lerp(NIGHT_HEMI_SKY, t);
         } else if (cyclePhase < 0.9) {
-            targetSky = NIGHT_SKY.clone();
-            currentLight = NIGHT_LIGHT.clone();
-            currentHemi = NIGHT_HEMI_SKY.clone();
+            _skyCol.copy(NIGHT_SKY);
+            _lightCol.copy(NIGHT_LIGHT);
+            _hemiCol.copy(NIGHT_HEMI_SKY);
         } else if (cyclePhase < 0.95) {
-            let t = (cyclePhase - 0.9) / 0.05;
-            targetSky = NIGHT_SKY.clone().lerp(SUNRISE_SKY, t);
-            currentLight = NIGHT_LIGHT.clone().lerp(SUNRISE_LIGHT, t);
-            currentHemi = NIGHT_HEMI_SKY.clone().lerp(SUNRISE_HEMI_SKY, t);
+            const t = (cyclePhase - 0.9) / 0.05;
+            _skyCol.copy(NIGHT_SKY).lerp(SUNRISE_SKY, t);
+            _lightCol.copy(NIGHT_LIGHT).lerp(SUNRISE_LIGHT, t);
+            _hemiCol.copy(NIGHT_HEMI_SKY).lerp(SUNRISE_HEMI_SKY, t);
         } else {
-            let t = (cyclePhase - 0.95) / 0.05;
-            targetSky = SUNRISE_SKY.clone().lerp(DAY_SKY, t);
-            currentLight = SUNRISE_LIGHT.clone().lerp(DAY_LIGHT, t);
-            currentHemi = SUNRISE_HEMI_SKY.clone().lerp(DAY_HEMI_SKY, t);
+            const t = (cyclePhase - 0.95) / 0.05;
+            _skyCol.copy(SUNRISE_SKY).lerp(DAY_SKY, t);
+            _lightCol.copy(SUNRISE_LIGHT).lerp(DAY_LIGHT, t);
+            _hemiCol.copy(SUNRISE_HEMI_SKY).lerp(DAY_HEMI_SKY, t);
         }
 
-        renderer.setClearColor(targetSky);
-        scene.fog.color.copy(targetSky);
-        scene.fog.density = 0.012 + (dayNightRatio * 0.005);
+        renderer.setClearColor(_skyCol);
+        scene.fog.color.copy(_skyCol);
+        scene.fog.density = 0.011 + dayNightRatio * 0.005;
 
-        dirLight.color.copy(currentLight);
-        dirLight.intensity = (0.75 - (dayNightRatio * 0.5));
+        dirLight.color.copy(_lightCol);
+        dirLight.intensity = 0.78 - dayNightRatio * 0.48;
 
-        // Update shadow light position to follow the sun relative to the car
-        const sunDist = 80;
-        dirLight.position.set(
-            vehicle.pos.x + 60,
-            55 - (dayNightRatio * 80),
-            vehicle.pos.z - 40
-        );
-        dirLight.target.position.copy(vehicle.pos);
+        // Texel-snapped directional shadow camera anchor (eliminates shadow crawl/shimmer)
+        const shadowSpan = 68; // [-34, 34]
+        const texelSize = shadowSpan / 1024;
+        const snapX = Math.round(vehicle.renderPos.x / texelSize) * texelSize;
+        const snapZ = Math.round(vehicle.renderPos.z / texelSize) * texelSize;
+        dirLight.position.set(snapX + 32, 42, snapZ - 24);
+        dirLight.target.position.set(snapX, 0, snapZ);
         dirLight.target.updateMatrixWorld();
 
-        // Subtle shadow jitter to simulate wind movement in foliage
-        const jitter = 0.05 * Math.sin(clock.getElapsedTime() * 2.0);
-        dirLight.shadow.camera.left = -50 + jitter;
-        dirLight.shadow.camera.right = 50 + jitter;
-        dirLight.shadow.camera.updateProjectionMatrix();
-
-        _windUniforms.uTime.value = clock.getElapsedTime();
-
-        ambientLight.color.copy(currentLight);
-        ambientLight.intensity = (0.65 - (dayNightRatio * 0.4));
-
-        hemiLight.color.copy(currentHemi);
+        _windUniforms.uTime.value = time;
+        ambientLight.color.copy(_lightCol);
+        ambientLight.intensity = 0.65 - dayNightRatio * 0.35;
+        hemiLight.color.copy(_hemiCol);
     }
 
-
-    // ─── ROAD SYSTEM (optimized) ───────────────────────────────────────────
+    // ─── ROAD SYSTEM ──────────────────────────────────────────────────────────
     function initRoad() {
         roadPoints.push({ x: 0, z: 0 });
         for (let i = 0; i < CFG.ROAD_AHEAD + 4; i++) extendRoadPoint();
@@ -822,25 +855,23 @@
         });
     }
 
-    function isPointOnRoad(wx, wz) {
-        const hw = CFG.ROAD_WIDTH * 0.75;
-        const d = getDistanceToRoad(wx, wz);
-        return d < hw;
-    }
-
     function getDistanceToRoad(wx, wz) {
         let minD2 = Infinity;
         const startIdx = Math.max(0, lastClosestRoadIdx - 20);
         const endIdx = Math.min(roadPoints.length - 1, lastClosestRoadIdx + 80);
         for (let i = startIdx; i < endIdx; i++) {
-            const a = roadPoints[i], b = roadPoints[i + 1];
+            const a = roadPoints[i];
+            const b = roadPoints[i + 1];
             if (!a || !b) continue;
-            const abx = b.x - a.x, abz = b.z - a.z;
+            const abx = b.x - a.x;
+            const abz = b.z - a.z;
             const len2 = abx * abx + abz * abz;
             if (len2 < 0.01) continue;
             let t = ((wx - a.x) * abx + (wz - a.z) * abz) / len2;
-            t = Math.max(0, Math.min(1, t));
-            const dx = wx - (a.x + t * abx), dz = wz - (a.z + t * abz);
+            if (t < 0) t = 0;
+            else if (t > 1) t = 1;
+            const dx = wx - (a.x + t * abx);
+            const dz = wz - (a.z + t * abz);
             const d2 = dx * dx + dz * dz;
             if (d2 < minD2) minD2 = d2;
         }
@@ -848,35 +879,43 @@
     }
 
     function rebuildRoadMeshes() {
-        // Remove old far meshes
         for (const [idx, mesh] of roadMeshes) {
             const pt = roadPoints[Math.min(idx + 1, roadPoints.length - 1)];
             if (!pt) continue;
-            const dx = pt.x - vehicle.pos.x, dz = pt.z - vehicle.pos.z;
-            if (dx * dx + dz * dz > CFG.DESPAWN_RADIUS * CFG.DESPAWN_RADIUS * 4) {
+            const dx = pt.x - vehicle.pos.x;
+            const dz = pt.z - vehicle.pos.z;
+            if (dx * dx + dz * dz > 110 * 110) {
                 scene.remove(mesh);
-                mesh.traverse(c => { if (c.geometry) c.geometry.dispose(); });
+                mesh.traverse((c) => {
+                    if (c.geometry && !c.userData.sharedGeo) c.geometry.dispose();
+                });
                 roadMeshes.delete(idx);
             }
         }
-        // Cached materials — never recreate
         if (!rebuildRoadMeshes._roadMat) {
             rebuildRoadMeshes._roadMat = new THREE.MeshPhongMaterial({ color: CFG.ROAD_COLOR, flatShading: true });
             rebuildRoadMeshes._lineMat = new THREE.MeshBasicMaterial({ color: 0xFFFFFF });
+            rebuildRoadMeshes._rumbleRedMat = new THREE.MeshBasicMaterial({ color: 0xCC2222 });
         }
         const roadMat = rebuildRoadMeshes._roadMat;
         const lineMat = rebuildRoadMeshes._lineMat;
+        const rumbleRedMat = rebuildRoadMeshes._rumbleRedMat;
+
         const startIdx = Math.max(0, lastClosestRoadIdx - 20);
         for (let i = startIdx; i < roadPoints.length - 1; i++) {
             if (roadMeshes.has(i)) continue;
-            const a = roadPoints[i], b = roadPoints[i + 1];
-            const dx = b.x - a.x, dz = b.z - a.z;
+            const a = roadPoints[i];
+            const b = roadPoints[i + 1];
+            const dx = b.x - a.x;
+            const dz = b.z - a.z;
             const len = Math.sqrt(dx * dx + dz * dz);
             if (len < 0.1) continue;
-            const nx = -dz / len, nz = dx / len;
+            const nx = -dz / len;
+            const nz = dx / len;
             const hw = CFG.ROAD_WIDTH / 2;
-            // Road surface
+
             const g = new THREE.Group();
+
             const rGeo = new THREE.BufferGeometry();
             rGeo.setAttribute('position', new THREE.Float32BufferAttribute([
                 a.x - nx * hw, 0.005, a.z - nz * hw,
@@ -886,10 +925,11 @@
             ], 3));
             rGeo.setIndex([0, 1, 2, 0, 2, 3]);
             rGeo.computeVertexNormals();
-            g.add(new THREE.Mesh(rGeo, roadMat));
-            // Single center line (one thin quad per segment)
-            const lw = 0.1, dirX = dx / len, dirZ = dz / len;
-            // Default dashed center line
+            const roadMesh = new THREE.Mesh(rGeo, roadMat);
+            roadMesh.receiveShadow = true;
+            g.add(roadMesh);
+
+            const lw = 0.1;
             if (i % 2 === 0) {
                 const lGeo = new THREE.BufferGeometry();
                 lGeo.setAttribute('position', new THREE.Float32BufferAttribute([
@@ -899,55 +939,44 @@
                     b.x - nx * lw, 0.01, b.z - nz * lw,
                 ], 3));
                 lGeo.setIndex([0, 1, 2, 0, 2, 3]);
-                lGeo.computeVertexNormals();
                 g.add(new THREE.Mesh(lGeo, lineMat));
             }
 
-            // Continuous Edge lines
             const elw = 0.15;
-            const edDist = hw - 0.4; // distance from center
+            const edDist = hw - 0.4;
             const eGeo = new THREE.BufferGeometry();
             eGeo.setAttribute('position', new THREE.Float32BufferAttribute([
-                // Left edge
                 a.x - nx * edDist - nx * elw, 0.01, a.z - nz * edDist - nz * elw,
                 a.x - nx * edDist + nx * elw, 0.01, a.z - nz * edDist + nz * elw,
                 b.x - nx * edDist + nx * elw, 0.01, b.z - nz * edDist + nz * elw,
                 b.x - nx * edDist - nx * elw, 0.01, b.z - nz * edDist - nz * elw,
-                // Right edge
                 a.x + nx * edDist - nx * elw, 0.01, a.z + nz * edDist - nz * elw,
                 a.x + nx * edDist + nx * elw, 0.01, a.z + nz * edDist + nz * elw,
                 b.x + nx * edDist + nx * elw, 0.01, b.z + nz * edDist + nz * elw,
                 b.x + nx * edDist - nx * elw, 0.01, b.z + nz * edDist - nz * elw,
             ], 3));
             eGeo.setIndex([0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]);
-            eGeo.computeVertexNormals();
             g.add(new THREE.Mesh(eGeo, lineMat));
 
-            // Rumble strips (red and white alternating blocks on the outside)
-            if (!rebuildRoadMeshes._rumbleRedMat) { rebuildRoadMeshes._rumbleRedMat = new THREE.MeshBasicMaterial({ color: 0xCC2222 }); }
             const rumbDist = hw - 0.15;
             const rumbW = 0.3;
-            const rumbMat = (i % 2 === 0) ? rebuildRoadMeshes._rumbleRedMat : lineMat;
+            const rumbMat = i % 2 === 0 ? rumbleRedMat : lineMat;
             const rumbGeo = new THREE.BufferGeometry();
             rumbGeo.setAttribute('position', new THREE.Float32BufferAttribute([
-                // Left Rumble
                 a.x - nx * rumbDist - nx * rumbW, 0.012, a.z - nz * rumbDist - nz * rumbW,
                 a.x - nx * rumbDist + nx * rumbW, 0.012, a.z - nz * rumbDist + nz * rumbW,
                 b.x - nx * rumbDist + nx * rumbW, 0.012, b.z - nz * rumbDist + nz * rumbW,
                 b.x - nx * rumbDist - nx * rumbW, 0.012, b.z - nz * rumbDist - nz * rumbW,
-                // Right Rumble
                 a.x + nx * rumbDist - nx * rumbW, 0.012, a.z + nz * rumbDist - nz * rumbW,
                 a.x + nx * rumbDist + nx * rumbW, 0.012, a.z + nz * rumbDist + nz * rumbW,
                 b.x + nx * rumbDist + nx * rumbW, 0.012, b.z + nz * rumbDist + nz * rumbW,
                 b.x + nx * rumbDist - nx * rumbW, 0.012, b.z + nz * rumbDist - nz * rumbW,
             ], 3));
             rumbGeo.setIndex([0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]);
-            rumbGeo.computeVertexNormals();
             g.add(new THREE.Mesh(rumbGeo, rumbMat));
 
-            // Lamp posts (every 5 segments, alternating sides along the road)
             if (i % 5 === 0) {
-                const side = (i % 10 === 0) ? -1 : 1;
+                const side = i % 10 === 0 ? -1 : 1;
                 const lamp = createLampPost();
                 lamp.position.set(a.x + nx * (hw + 1.2) * side, 0, a.z + nz * (hw + 1.2) * side);
                 lamp.rotation.y = Math.atan2(nx, nz) + (side === 1 ? Math.PI : 0);
@@ -960,21 +989,25 @@
     }
 
     function updateRoad() {
-        let minDist = Infinity, closestIdx = lastClosestRoadIdx;
+        let minDist = Infinity;
+        let closestIdx = lastClosestRoadIdx;
         const startIdx = Math.max(0, lastClosestRoadIdx - 5);
         for (let i = startIdx; i < roadPoints.length; i++) {
-            const dx = roadPoints[i].x - vehicle.pos.x, dz = roadPoints[i].z - vehicle.pos.z;
+            const dx = roadPoints[i].x - vehicle.pos.x;
+            const dz = roadPoints[i].z - vehicle.pos.z;
             const d = dx * dx + dz * dz;
-            if (d < minDist) { minDist = d; closestIdx = i; }
+            if (d < minDist) {
+                minDist = d;
+                closestIdx = i;
+            }
         }
         lastClosestRoadIdx = closestIdx;
         while (roadPoints.length - closestIdx < CFG.ROAD_AHEAD) extendRoadPoint();
         rebuildRoadMeshes();
     }
 
-
-    // ─── WORLD GENERATION ────────────────────────────────────────────────────────
-    const objPools = { tree: [], rock: [], bush: [], flowers: [], cone: [], crate: [], grass: [], deer: [], bird: [], butterfly: [] };
+    // ─── WORLD GENERATION (POOLED & SHARED GEOMETRIES) ───────────────────────
+    const objPools = { tree: [], rock: [], bush: [], deer: [], bird: [], butterfly: [] };
     function getPooled(type, createFn, rng) {
         let obj;
         if (objPools[type] && objPools[type].length > 0) {
@@ -991,101 +1024,97 @@
         const playerCellX = Math.floor(vehicle.pos.x / CFG.CELL_SIZE);
         const playerCellZ = Math.floor(vehicle.pos.z / CFG.CELL_SIZE);
         const cellRange = Math.ceil(CFG.SPAWN_RADIUS / CFG.CELL_SIZE);
-        const matrix = new THREE.Matrix4();
+        let foliageChanged = false;
 
         for (let cx = playerCellX - cellRange; cx <= playerCellX + cellRange; cx++) {
             for (let cz = playerCellZ - cellRange; cz <= playerCellZ + cellRange; cz++) {
                 const key = cx + ',' + cz;
                 if (worldObjects.has(key)) continue;
+
                 const cellWorldX = cx * CFG.CELL_SIZE + CFG.CELL_SIZE / 2;
                 const cellWorldZ = cz * CFG.CELL_SIZE + CFG.CELL_SIZE / 2;
-                const dist = Math.sqrt(Math.pow(cellWorldX - vehicle.pos.x, 2) + Math.pow(cellWorldZ - vehicle.pos.z, 2));
+                const dist = Math.hypot(cellWorldX - vehicle.pos.x, cellWorldZ - vehicle.pos.z);
                 if (dist > CFG.SPAWN_RADIUS) continue;
 
                 const distToRoad = getDistanceToRoad(cellWorldX, cellWorldZ);
-                if (distToRoad < CFG.ROAD_WIDTH * 0.8) {
+                if (distToRoad < CFG.ROAD_WIDTH * 0.85) {
                     worldObjects.set(key, { meshes: [] });
                     continue;
                 }
 
                 const rng = cellRng(cx, cz);
                 const cellData = { meshes: [], foliage: { grass: [], flowerStems: [], flowerHeads: [[], [], []] } };
-                const objectCount = 10 + Math.floor(rng() * 10);
-                const isRoadside = distToRoad > 9 && distToRoad < 22;
+                const objectCount = 8 + Math.floor(rng() * 7);
+                const isRoadside = distToRoad > 9 && distToRoad < 24;
 
                 for (let o = 0; o < objectCount; o++) {
                     const roll = rng();
-                    const offsetX = (rng() - 0.5) * CFG.CELL_SIZE * 0.95;
-                    const offsetZ = (rng() - 0.5) * CFG.CELL_SIZE * 0.95;
-                    const wx = cellWorldX + offsetX, wz = cellWorldZ + offsetZ;
+                    const wx = cellWorldX + (rng() - 0.5) * CFG.CELL_SIZE * 0.92;
+                    const wz = cellWorldZ + (rng() - 0.5) * CFG.CELL_SIZE * 0.92;
 
-                    if (roll < 0.08) {
+                    if (roll < 0.10) {
                         const tree = getPooled('tree', createTree, rng);
                         tree.position.set(wx, 0, wz);
-                        scene.add(tree);
                         cellData.meshes.push(tree);
-                    } else if (roll < 0.15) {
+                    } else if (roll < 0.17) {
                         const bush = getPooled('bush', createBush, rng);
                         bush.position.set(wx, 0, wz);
                         bush.rotation.y = rng() * Math.PI * 2;
-                        scene.add(bush);
                         cellData.meshes.push(bush);
-                    } else if (roll < 0.16) {
-                        // Spawn a Deer (approx 1% chance per object roll in the cell)
+                    } else if (roll < 0.185) {
                         const deer = getPooled('deer', createDeer, rng);
-                        // Put deer directly on the ground
                         deer.position.set(wx, 0, wz);
-                        // Make deer face a random direction
                         deer.rotation.y = rng() * Math.PI * 2;
-                        scene.add(deer);
                         cellData.meshes.push(deer);
-                    } else if (roll < 0.17) {
-                        // Spawn a Bird
+                    } else if (roll < 0.198) {
                         const bird = getPooled('bird', createBird, rng);
-                        bird.position.set(wx, 4 + rng() * 6, wz); // Flying high up
-                        bird.rotation.y = rng() * Math.PI * 2;
-                        scene.add(bird);
+                        const by = 4.5 + rng() * 5.0;
+                        bird.position.set(wx, by, wz);
+                        bird.userData.baseX = wx;
+                        bird.userData.baseY = by;
+                        bird.userData.baseZ = wz;
                         cellData.meshes.push(bird);
-                    } else if (roll < 0.18) {
-                        // Spawn a Butterfly
+                    } else if (roll < 0.215) {
                         const butterfly = getPooled('butterfly', createButterfly, rng);
-                        butterfly.position.set(wx, 0.5 + rng() * 1.5, wz); // Flying low
-                        butterfly.rotation.y = rng() * Math.PI * 2;
-                        scene.add(butterfly);
+                        const by = 0.6 + rng() * 1.4;
+                        butterfly.position.set(wx, by, wz);
+                        butterfly.userData.baseX = wx;
+                        butterfly.userData.baseY = by;
+                        butterfly.userData.baseZ = wz;
                         cellData.meshes.push(butterfly);
                     } else if (isRoadside) {
-                        // Very rare occurrence for Family Camp
-                        if (rng() < 0.005 && !window.hasSpawnedFamilyCamp && vehicle.distTravelled > 200) {
+                        if (rng() < 0.005 && !window.hasSpawnedFamilyCamp && vehicle.distTravelled > 180) {
                             window.hasSpawnedFamilyCamp = true;
                             const camp = createFamilyCamp();
-                            // Place it alongside the road, facing the road
                             camp.position.set(wx, 0, wz);
-                            // Face roughly towards the origin of the cell (often towards road)
                             camp.lookAt(cellWorldX, 0, cellWorldZ);
                             scene.add(camp);
                             cellData.meshes.push(camp);
-                        } else if (rng() < 0.95) {
-                            const count = 15 + Math.floor(rng() * 10);
+                        } else if (rng() < 0.9) {
+                            const count = 6 + Math.floor(rng() * 5);
                             for (let i = 0; i < count; i++) {
-                                const h = 0.4 + rng() * 0.8;
-                                const px = wx + (rng() - 0.5) * 0.8;
-                                const pz = wz + (rng() - 0.5) * 0.8;
-                                matrix.identity().makeRotationY(rng() * Math.PI);
-                                matrix.premultiply(new THREE.Matrix4().makeScale(1, h, 1));
-                                matrix.setPosition(px, 0, pz);
-                                cellData.foliage.grass.push(matrix.clone());
+                                const h = 0.4 + rng() * 0.7;
+                                const px = wx + (rng() - 0.5) * 0.9;
+                                const pz = wz + (rng() - 0.5) * 0.9;
+                                _m4.makeRotationY(rng() * Math.PI);
+                                _m4Scale.makeScale(1, h, 1);
+                                _m4.premultiply(_m4Scale);
+                                _m4.setPosition(px, 0, pz);
+                                cellData.foliage.grass.push(_m4.clone());
+                                foliageChanged = true;
                             }
                         } else {
-                            const count = 8 + Math.floor(rng() * 7);
+                            const count = 4 + Math.floor(rng() * 4);
                             for (let i = 0; i < count; i++) {
                                 const h = 0.3 + rng() * 0.4;
-                                const px = wx + (rng() - 0.5) * 1.5;
-                                const pz = wz + (rng() - 0.5) * 1.5;
-                                matrix.identity().makeScale(1, h, 1).setPosition(px, 0, pz);
-                                cellData.foliage.flowerStems.push(matrix.clone());
+                                const px = wx + (rng() - 0.5) * 1.4;
+                                const pz = wz + (rng() - 0.5) * 1.4;
+                                _m4.makeScale(1, h, 1).setPosition(px, 0, pz);
+                                cellData.foliage.flowerStems.push(_m4.clone());
                                 const pIdx = Math.floor(rng() * 3);
-                                matrix.identity().setPosition(px, h + 0.04, pz);
-                                cellData.foliage.flowerHeads[pIdx].push(matrix.clone());
+                                _m4.identity().setPosition(px, h + 0.04, pz);
+                                cellData.foliage.flowerHeads[pIdx].push(_m4.clone());
+                                foliageChanged = true;
                             }
                         }
                     }
@@ -1096,47 +1125,52 @@
 
         for (const [key, cellData] of worldObjects) {
             const [cxStr, czStr] = key.split(',');
-            const cx = parseInt(cxStr), cz = parseInt(czStr);
+            const cx = parseInt(cxStr, 10);
+            const cz = parseInt(czStr, 10);
             const cellWorldX = cx * CFG.CELL_SIZE + CFG.CELL_SIZE / 2;
             const cellWorldZ = cz * CFG.CELL_SIZE + CFG.CELL_SIZE / 2;
-            const dist = Math.sqrt(Math.pow(cellWorldX - vehicle.pos.x, 2) + Math.pow(cellWorldZ - vehicle.pos.z, 2));
+            const dist = Math.hypot(cellWorldX - vehicle.pos.x, cellWorldZ - vehicle.pos.z);
 
             if (dist > CFG.DESPAWN_RADIUS) {
                 const meshes = cellData.meshes || [];
-                meshes.forEach(m => {
+                for (let i = 0; i < meshes.length; i++) {
+                    const m = meshes[i];
                     scene.remove(m);
                     if (m.userData.type && objPools[m.userData.type]) {
                         objPools[m.userData.type].push(m);
-                    } else {
-                        if (m.traverse) m.traverse(c => { if (c.geometry) c.geometry.dispose(); });
                     }
-                });
+                }
+                if (cellData.foliage && (cellData.foliage.grass.length > 0 || cellData.foliage.flowerStems.length > 0)) {
+                    foliageChanged = true;
+                }
                 worldObjects.delete(key);
             }
         }
-        syncFoliageInstances();
+
+        if (foliageChanged) syncFoliageInstances();
     }
 
     function syncFoliageInstances() {
         if (!grassInstances) return;
-        let gIdx = 0, sIdx = 0;
+        let gIdx = 0;
+        let sIdx = 0;
         const hIndices = [0, 0, 0];
         const headCountPerPool = Math.floor(MAX_FLOWERS / 3);
 
         for (const cellData of worldObjects.values()) {
             if (!cellData.foliage) continue;
-            for (let i = 0; i < cellData.foliage.grass.length; i++) {
-                if (gIdx < MAX_GRASS) grassInstances.setMatrixAt(gIdx++, cellData.foliage.grass[i]);
+            const grass = cellData.foliage.grass;
+            for (let i = 0; i < grass.length && gIdx < MAX_GRASS; i++) {
+                grassInstances.setMatrixAt(gIdx++, grass[i]);
             }
-            for (let i = 0; i < cellData.foliage.flowerStems.length; i++) {
-                if (sIdx < MAX_FLOWERS) flowerStemInstances.setMatrixAt(sIdx++, cellData.foliage.flowerStems[i]);
+            const stems = cellData.foliage.flowerStems;
+            for (let i = 0; i < stems.length && sIdx < MAX_FLOWERS; i++) {
+                flowerStemInstances.setMatrixAt(sIdx++, stems[i]);
             }
             for (let poolIdx = 0; poolIdx < 3; poolIdx++) {
                 const heads = cellData.foliage.flowerHeads[poolIdx];
-                for (let i = 0; i < heads.length; i++) {
-                    if (hIndices[poolIdx] < headCountPerPool) {
-                        flowerHeadInstances[poolIdx].setMatrixAt(hIndices[poolIdx]++, heads[i]);
-                    }
+                for (let i = 0; i < heads.length && hIndices[poolIdx] < headCountPerPool; i++) {
+                    flowerHeadInstances[poolIdx].setMatrixAt(hIndices[poolIdx]++, heads[i]);
                 }
             }
         }
@@ -1144,10 +1178,10 @@
         grassInstances.instanceMatrix.needsUpdate = true;
         flowerStemInstances.count = sIdx;
         flowerStemInstances.instanceMatrix.needsUpdate = true;
-        flowerHeadInstances.forEach((m, i) => {
-            m.count = hIndices[i];
-            m.instanceMatrix.needsUpdate = true;
-        });
+        for (let i = 0; i < flowerHeadInstances.length; i++) {
+            flowerHeadInstances[i].count = hIndices[i];
+            flowerHeadInstances[i].instanceMatrix.needsUpdate = true;
+        }
     }
 
     function initFoliageInstancing() {
@@ -1155,104 +1189,95 @@
         grassGeo.translate(0, 0.5, 0);
         grassInstances = new THREE.InstancedMesh(grassGeo, _stemMat, MAX_GRASS);
         grassInstances.count = 0;
+        grassInstances.frustumCulled = false;
         scene.add(grassInstances);
 
         const stemGeo = new THREE.CylinderGeometry(0.03, 0.03, 1.0, 3);
         stemGeo.translate(0, 0.5, 0);
         flowerStemInstances = new THREE.InstancedMesh(stemGeo, _stemMat, MAX_FLOWERS);
         flowerStemInstances.count = 0;
+        flowerStemInstances.frustumCulled = false;
         scene.add(flowerStemInstances);
 
         const headColors = [0xFF5252, 0xFFEB3B, 0xE91E63];
-        flowerHeadInstances = headColors.map(color => {
-            const mesh = new THREE.InstancedMesh(new THREE.SphereGeometry(0.1, 4, 3), new THREE.MeshBasicMaterial({ color }), Math.floor(MAX_FLOWERS / 3));
+        const headGeo = new THREE.SphereGeometry(0.1, 4, 3);
+        flowerHeadInstances = headColors.map((color) => {
+            const mesh = new THREE.InstancedMesh(
+                headGeo,
+                new THREE.MeshBasicMaterial({ color }),
+                Math.floor(MAX_FLOWERS / 3)
+            );
             mesh.count = 0;
+            mesh.frustumCulled = false;
             scene.add(mesh);
             return mesh;
         });
     }
 
-    // ─── ENHANCED OBJECT FACTORIES ──────────────────────────────────────────
-
+    // ─── SHARED-GEOMETRY OBJECT FACTORIES ──────────────────────────────────────
     function createTree(rng) {
         const group = new THREE.Group();
-        const trunkH = 2.0 + rng() * 3.0, trunkR = 0.15 + rng() * 0.15;
-        // High poly trunk
-        const trunk = new THREE.Mesh(new THREE.CylinderGeometry(trunkR * 0.7, trunkR, trunkH, 12), _treeTrunkMat);
-        trunk.position.y = trunkH / 2; group.add(trunk);
+        const trunkH = 2.0 + rng() * 2.5;
+        const trunk = new THREE.Mesh(_geo.trunk, _treeTrunkMat);
+        trunk.scale.set(0.8 + rng() * 0.4, trunkH, 0.8 + rng() * 0.4);
+        trunk.position.y = trunkH / 2;
+        group.add(trunk);
 
-        const layers = 3 + Math.floor(rng() * 4);
+        const layers = 3 + Math.floor(rng() * 3);
         const fMat = _treeFoliageMats[Math.floor(rng() * _treeFoliageMats.length)];
         const treeType = rng();
 
         if (treeType > 0.6) {
-            // Pine tree style (steep overlapping cones, high poly)
             for (let i = 0; i < layers; i++) {
-                const h = 1.8 + rng() * 1.2;
-                const w = (1.8 - i * 0.3) + rng() * 0.4;
-                const f = new THREE.Mesh(new THREE.ConeGeometry(w, h, 16), fMat);
-                f.position.y = trunkH * 0.6 + i * 0.9;
+                const h = 1.6 + rng() * 1.1;
+                const w = (1.7 - i * 0.28) + rng() * 0.35;
+                const f = new THREE.Mesh(_geo.pineCone, fMat);
+                f.scale.set(w, h, w);
+                f.position.y = trunkH * 0.65 + i * 0.85;
                 group.add(f);
             }
         } else if (treeType > 0.3) {
-            // Oak/Round style (overlapping icospheres, higher detail)
-            const clusterCount = layers * 2;
+            const clusterCount = layers + 2;
             for (let i = 0; i < clusterCount; i++) {
-                const r = 1.0 + rng() * 1.2;
-                // Note: detail level 1 for much better rounding on icospheres
-                const f = new THREE.Mesh(new THREE.IcosahedronGeometry(r, 1), fMat);
-                f.position.set((rng() - 0.5) * 2.5, trunkH + (rng() - 0.2) * 3.0, (rng() - 0.5) * 2.5);
+                const r = 1.0 + rng() * 0.9;
+                const f = new THREE.Mesh(_geo.oakBlob, fMat);
+                f.scale.set(r, r, r);
+                f.position.set((rng() - 0.5) * 2.0, trunkH + (rng() - 0.15) * 2.4, (rng() - 0.5) * 2.0);
                 f.rotation.set(rng() * Math.PI, rng() * Math.PI, 0);
                 group.add(f);
             }
         } else {
-            // Slim Poplar style (smoother cylinders)
-            for (let i = 0; i < layers + 2; i++) {
-                const r = 0.6 + rng() * 0.4;
-                const f = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.8, r, 1.2, 12), fMat);
-                f.position.y = trunkH * 0.5 + i * 0.8;
+            for (let i = 0; i < layers + 1; i++) {
+                const r = 0.6 + rng() * 0.35;
+                const f = new THREE.Mesh(_geo.poplarSeg, fMat);
+                f.scale.set(r, 1.15, r);
+                f.position.y = trunkH * 0.55 + i * 0.78;
                 group.add(f);
             }
         }
 
-        const scale = 0.7 + rng() * 1.2; group.scale.set(scale, scale, scale);
+        const scale = 0.75 + rng() * 1.0;
+        group.scale.set(scale, scale, scale);
         group.rotation.y = rng() * Math.PI * 2;
-
-        group.traverse(c => {
+        group.traverse((c) => {
             if (c.isMesh) {
                 c.castShadow = true;
                 c.receiveShadow = true;
             }
         });
-
-        return group;
-    }
-
-    function createRock(rng) {
-        const group = new THREE.Group();
-        const mat = _rockMats[Math.floor(rng() * _rockMats.length)];
-        const size = 0.5 + rng() * 1.2;
-        // Dodecahedron detail 1 for more complex rock shapes
-        const rock = new THREE.Mesh(new THREE.DodecahedronGeometry(size, 1), mat);
-        rock.position.y = size * 0.4; rock.scale.set(1.0 + rng() * 0.3, 0.4 + rng() * 0.3, 1.0 + rng() * 0.3);
-        rock.rotation.set(rng() * 0.3, rng() * Math.PI, rng() * 0.3); group.add(rock);
-        if (rng() > 0.4) {
-            const s2 = size * (0.25 + rng() * 0.3);
-            const r2 = new THREE.Mesh(new THREE.DodecahedronGeometry(s2, 1), mat);
-            r2.position.set((rng() - 0.5) * size * 1.5, s2 * 0.35, (rng() - 0.5) * size * 1.5);
-            r2.scale.y = 0.5 + rng() * 0.3; group.add(r2);
-        }
         return group;
     }
 
     function createBush(rng) {
         const group = new THREE.Group();
         const mat = _bushMats[Math.floor(rng() * _bushMats.length)];
-        for (let i = 0; i < 2 + Math.floor(rng() * 2); i++) {
-            const r = 0.4 + rng() * 0.5;
-            const sphere = new THREE.Mesh(new THREE.IcosahedronGeometry(r, 0), mat);
-            sphere.position.set((rng() - 0.5) * 1.0, r * 0.55, (rng() - 0.5) * 1.0);
-            sphere.scale.y = 0.6 + rng() * 0.4; group.add(sphere);
+        const puffs = 2 + Math.floor(rng() * 2);
+        for (let i = 0; i < puffs; i++) {
+            const r = 0.4 + rng() * 0.45;
+            const sphere = new THREE.Mesh(_geo.bush, mat);
+            sphere.position.set((rng() - 0.5) * 0.9, r * 0.55, (rng() - 0.5) * 0.9);
+            sphere.scale.set(r, r * (0.6 + rng() * 0.4), r);
+            group.add(sphere);
         }
         return group;
     }
@@ -1261,169 +1286,115 @@
         const group = new THREE.Group();
         group.userData.isCamp = true;
 
-        // 1. Tent (Pyramid shape)
         const tentGeo = new THREE.ConeGeometry(1.8, 2.0, 4);
         tentGeo.rotateY(Math.PI / 4);
-        const tentMat = new THREE.MeshPhongMaterial({ color: 0xE67E22, flatShading: true }); // Orange tent
-        const tent = new THREE.Mesh(tentGeo, tentMat);
+        const tent = new THREE.Mesh(tentGeo, new THREE.MeshPhongMaterial({ color: 0xE67E22, flatShading: true }));
         tent.position.set(-2, 1.0, -1);
-        tent.castShadow = true; tent.receiveShadow = true;
+        tent.castShadow = true;
+        tent.receiveShadow = true;
         group.add(tent);
 
-        // 2. Campfire Base (Rocks)
         const fireGroup = new THREE.Group();
         const rockMat = new THREE.MeshPhongMaterial({ color: 0x555555, flatShading: true });
         for (let i = 0; i < 8; i++) {
-            const rock = new THREE.Mesh(new THREE.DodecahedronGeometry(0.2, 0), rockMat);
+            const rock = new THREE.Mesh(_geo.rock, rockMat);
             const a = (i / 8) * Math.PI * 2;
+            rock.scale.set(0.2, 0.2, 0.2);
             rock.position.set(Math.cos(a) * 0.5, 0.1, Math.sin(a) * 0.5);
             fireGroup.add(rock);
         }
-        // Campfire light (Warm orange)
-        const fireLight = new THREE.PointLight(0xFF5500, 3.0, 20);
-        fireLight.position.set(0, 0.5, 0);
-        fireLight.castShadow = false;
-        fireGroup.add(fireLight);
-        // Fire particles / mesh
-        const fireMesh = new THREE.Mesh(new THREE.ConeGeometry(0.3, 0.6, 3), new THREE.MeshBasicMaterial({ color: 0xFFAA00 }));
-        fireMesh.position.set(0, 0.3, 0);
+
+        // Glow disc instead of expensive dynamic PointLight
+        const firePool = new THREE.Mesh(
+            _geo.lampPool,
+            new THREE.MeshBasicMaterial({ color: 0xFF6600, transparent: true, opacity: 0.0, depthWrite: false })
+        );
+        firePool.position.y = 0.02;
+        firePool.userData.sharedGeo = true;
+        fireGroup.add(firePool);
+
+        const fireMesh = new THREE.Mesh(
+            new THREE.ConeGeometry(0.32, 0.7, 5),
+            new THREE.MeshBasicMaterial({ color: 0xFFAA00 })
+        );
+        fireMesh.position.set(0, 0.35, 0);
         fireGroup.add(fireMesh);
-        group.userData.fireLight = fireLight;
+
+        group.userData.firePool = firePool;
+        group.userData.fireMesh = fireMesh;
         group.add(fireGroup);
 
-        // 3. Sitting Logs
         const logMat = new THREE.MeshPhongMaterial({ color: 0x5A3A22, flatShading: true });
         const logGeo = new THREE.CylinderGeometry(0.2, 0.2, 1.5, 6);
         logGeo.rotateZ(Math.PI / 2);
 
         const log1 = new THREE.Mesh(logGeo, logMat);
         log1.position.set(0, 0.2, 1.2);
-        log1.castShadow = true; log1.receiveShadow = true;
+        log1.castShadow = true;
         group.add(log1);
 
         const log2 = new THREE.Mesh(logGeo, logMat);
         log2.position.set(0, 0.2, -1.2);
-        log2.castShadow = true; log2.receiveShadow = true;
+        log2.castShadow = true;
         group.add(log2);
-
-        // 4. Family Members (Simple Blocky People)
-        const skinMat = new THREE.MeshPhongMaterial({ color: 0xFFDAB9 });
-        const shirtMats = [new THREE.MeshPhongMaterial({ color: 0x2980B9 }), new THREE.MeshPhongMaterial({ color: 0xC0392B }), new THREE.MeshPhongMaterial({ color: 0x27AE60 })];
-        const pantsMat = new THREE.MeshPhongMaterial({ color: 0x2C3E50 });
-
-        function makePerson(shirtMat, scaleFactor) {
-            const pGroup = new THREE.Group();
-            // Body (Sitting)
-            const body = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.5, 0.2), shirtMat);
-            body.position.set(0, 0.45, 0); pGroup.add(body);
-            // Head
-            const head = new THREE.Mesh(new THREE.BoxGeometry(0.25, 0.25, 0.25), skinMat);
-            head.position.set(0, 0.825, 0); pGroup.add(head);
-            // Legs
-            const legs = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.2, 0.4), pantsMat);
-            legs.position.set(0, 0.1, 0.1); pGroup.add(legs);
-
-            pGroup.scale.set(scaleFactor, scaleFactor, scaleFactor);
-            pGroup.traverse(c => { if (c.isMesh) { c.castShadow = true; c.receiveShadow = true; } });
-            return pGroup;
-        }
-
-        // Parent 1
-        const dad = makePerson(shirtMats[0], 1.0);
-        dad.position.set(-0.3, 0.2, 1.2); dad.rotation.y = Math.PI;
-        group.add(dad);
-
-        // Parent 2
-        const mom = makePerson(shirtMats[1], 0.95);
-        mom.position.set(0.4, 0.2, 1.2); mom.rotation.y = Math.PI;
-        group.add(mom);
-
-        // Child
-        const child = makePerson(shirtMats[2], 0.65);
-        child.position.set(0, 0.2, -1.2);
-        group.add(child);
 
         return group;
     }
 
     function createDeer(rng) {
         const group = new THREE.Group();
-        group.userData.type = 'deer'; // Mark for object pool
+        group.userData.type = 'deer';
 
-        // Deer Materials
-        const bodyMat = new THREE.MeshPhongMaterial({ color: 0x8B5A2B, flatShading: true }); // Brown
-        const bellyMat = new THREE.MeshPhongMaterial({ color: 0xD2B48C, flatShading: true }); // Tan
-        const antlerMat = new THREE.MeshPhongMaterial({ color: 0xDEB887, flatShading: true }); // Light wood
-        const noseMat = new THREE.MeshPhongMaterial({ color: 0x111111, flatShading: true }); // Black
-
-        // 1. Body
-        const bodyGeo = new THREE.BoxGeometry(0.5, 0.6, 1.2);
-        const body = new THREE.Mesh(bodyGeo, bodyMat);
+        const body = new THREE.Mesh(_geo.deerBody, _deerBodyMat);
         body.position.set(0, 0.9, 0);
         group.add(body);
 
-        // Belly accent
-        const bellyGeo = new THREE.BoxGeometry(0.48, 0.2, 1.1);
-        const belly = new THREE.Mesh(bellyGeo, bellyMat);
+        const belly = new THREE.Mesh(_geo.deerBelly, _deerBellyMat);
         belly.position.set(0, 0.7, 0);
         group.add(belly);
 
-        // 2. Neck
-        const neckGeo = new THREE.BoxGeometry(0.3, 0.7, 0.3);
         const neckGroup = new THREE.Group();
-        neckGroup.position.set(0, 1.05, 0.5); // Pivot point at bottom of neck
-        const neck = new THREE.Mesh(neckGeo, bodyMat);
-        neck.position.set(0, 0.35, 0); // Offset geometry
+        neckGroup.position.set(0, 1.05, 0.5);
+        const neck = new THREE.Mesh(_geo.deerNeck, _deerBodyMat);
+        neck.position.set(0, 0.35, 0);
         neckGroup.add(neck);
-        neckGroup.rotation.x = -0.3; // Angle forward initially
+        neckGroup.rotation.x = -0.3;
         group.add(neckGroup);
         group.userData.neck = neckGroup;
 
-        // 3. Head (Child of neck so it moves with it)
         const headGroup = new THREE.Group();
-        headGroup.position.set(0, 0.7, 0); // Pivot at top of neck
+        headGroup.position.set(0, 0.7, 0);
         neckGroup.add(headGroup);
-        group.userData.head = headGroup;
 
-        const headGeo = new THREE.BoxGeometry(0.35, 0.4, 0.6);
-        const head = new THREE.Mesh(headGeo, bodyMat);
+        const head = new THREE.Mesh(_geo.deerHead, _deerBodyMat);
         head.position.set(0, 0, 0.25);
         headGroup.add(head);
 
-        // Snout / Nose
-        const snoutGeo = new THREE.BoxGeometry(0.25, 0.2, 0.4);
-        const snout = new THREE.Mesh(snoutGeo, bodyMat);
+        const snout = new THREE.Mesh(_geo.deerSnout, _deerBodyMat);
         snout.position.set(0, -0.1, 0.3);
         headGroup.add(snout);
 
-        const nose = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.1, 0.1), noseMat);
+        const nose = new THREE.Mesh(_geo.deerNose, _deerNoseMat);
         nose.position.set(0, -0.05, 0.5);
         headGroup.add(nose);
 
-        // Ears
-        const earGeo = new THREE.BoxGeometry(0.1, 0.25, 0.1);
         for (let s = -1; s <= 1; s += 2) {
-            const ear = new THREE.Mesh(earGeo, bodyMat);
+            const ear = new THREE.Mesh(_geo.deerEar, _deerBodyMat);
             ear.position.set(s * 0.2, 0.15, -0.2);
             ear.rotation.z = s * -0.5;
             ear.rotation.x = -0.2;
             headGroup.add(ear);
         }
 
-        // 4. Antlers (Only 50% chance to be a buck)
         if (rng() > 0.5) {
-            const antlerBaseGeo = new THREE.BoxGeometry(0.05, 0.6, 0.05);
-            const antlerBranchGeo = new THREE.BoxGeometry(0.04, 0.3, 0.04);
             for (let s = -1; s <= 1; s += 2) {
-                // Main stem
-                const aMain = new THREE.Mesh(antlerBaseGeo, antlerMat);
+                const aMain = new THREE.Mesh(_geo.deerAntlerMain, _deerAntlerMat);
                 aMain.position.set(s * 0.15, 0.4, -0.1);
                 aMain.rotation.z = s * -0.3;
                 aMain.rotation.x = 0.2;
                 headGroup.add(aMain);
 
-                // Branch
-                const aBranch = new THREE.Mesh(antlerBranchGeo, antlerMat);
+                const aBranch = new THREE.Mesh(_geo.deerAntlerBranch, _deerAntlerMat);
                 aBranch.position.set(s * 0.25, 0.5, 0);
                 aBranch.rotation.z = s * -0.6;
                 aBranch.rotation.x = 0.4;
@@ -1431,73 +1402,55 @@
             }
         }
 
-        // 5. Legs
-        const legGeo = new THREE.BoxGeometry(0.15, 0.8, 0.15);
         const legPositions = [
-            { x: -0.15, z: 0.4 }, { x: 0.15, z: 0.4 },  // Front
-            { x: -0.15, z: -0.4 }, { x: 0.15, z: -0.4 } // Back
+            { x: -0.15, z: 0.4 }, { x: 0.15, z: 0.4 },
+            { x: -0.15, z: -0.4 }, { x: 0.15, z: -0.4 },
         ];
-
-        legPositions.forEach(pos => {
-            const leg = new THREE.Mesh(legGeo, bodyMat);
+        legPositions.forEach((pos) => {
+            const leg = new THREE.Mesh(_geo.deerLeg, _deerBodyMat);
             leg.position.set(pos.x, 0.4, pos.z);
             group.add(leg);
         });
 
-        // 6. Tail
-        const tailGeo = new THREE.BoxGeometry(0.15, 0.25, 0.15);
-        const tail = new THREE.Mesh(tailGeo, bellyMat); // Whiteish tail
+        const tail = new THREE.Mesh(_geo.deerTail, _deerBellyMat);
         tail.position.set(0, 1.1, -0.65);
         tail.rotation.x = -0.5;
         group.add(tail);
 
-        // Scale and cleanup
-        const scale = 0.8 + rng() * 0.4; // Randomize sizing a bit
+        const scale = 0.8 + rng() * 0.4;
         group.scale.set(scale, scale, scale);
-
-        group.traverse(c => {
-            if (c.isMesh) {
-                c.castShadow = true;
-                c.receiveShadow = true;
-            }
+        group.traverse((c) => {
+            if (c.isMesh) c.castShadow = true;
         });
-
         return group;
     }
 
     function createBird(rng) {
         const group = new THREE.Group();
         group.userData.type = 'bird';
-        group.userData.flightSpeed = 4 + rng() * 4;
+        group.userData.flightSpeed = 1.2 + rng() * 1.4;
+        group.userData.orbitRadius = 3.0 + rng() * 4.5;
         group.userData.timeOffset = rng() * 100;
 
-        const bodyMat = new THREE.MeshPhongMaterial({ color: 0x111111, flatShading: true }); // Crow/raven style
-        const bodyGeo = new THREE.ConeGeometry(0.1, 0.4, 4);
-        bodyGeo.rotateX(Math.PI / 2);
-        const body = new THREE.Mesh(bodyGeo, bodyMat);
+        const body = new THREE.Mesh(_geo.birdBody, _birdMat);
         group.add(body);
 
-        const wingGeo = new THREE.BoxGeometry(0.5, 0.02, 0.15);
-        // left wing
         const lWingGroup = new THREE.Group();
         lWingGroup.position.set(0.05, 0, 0);
-        const lWing = new THREE.Mesh(wingGeo, bodyMat);
+        const lWing = new THREE.Mesh(_geo.birdWing, _birdMat);
         lWing.position.set(0.25, 0, 0);
         lWingGroup.add(lWing);
         group.add(lWingGroup);
 
-        // right wing
         const rWingGroup = new THREE.Group();
         rWingGroup.position.set(-0.05, 0, 0);
-        const rWing = new THREE.Mesh(wingGeo, bodyMat);
+        const rWing = new THREE.Mesh(_geo.birdWing, _birdMat);
         rWing.position.set(-0.25, 0, 0);
         rWingGroup.add(rWing);
         group.add(rWingGroup);
 
         group.userData.lWing = lWingGroup;
         group.userData.rWing = rWingGroup;
-
-        group.traverse(c => { if (c.isMesh) { c.castShadow = true; c.receiveShadow = true; } });
         return group;
     }
 
@@ -1505,175 +1458,175 @@
         const group = new THREE.Group();
         group.userData.type = 'butterfly';
         group.userData.timeOffset = rng() * 100;
+        const wingMat = _butterflyMats[Math.floor(rng() * _butterflyMats.length)];
 
-        const colors = [0xFF5733, 0x33FF57, 0x3357FF, 0xF1C40F, 0x9B59B6];
-        const wingMat = new THREE.MeshBasicMaterial({ color: colors[Math.floor(rng() * colors.length)], side: THREE.DoubleSide });
-
-        const wingGeo = new THREE.PlaneGeometry(0.2, 0.2);
-        wingGeo.rotateX(Math.PI / 2);
-
-        // left wing
         const lWingGroup = new THREE.Group();
-        const lWing = new THREE.Mesh(wingGeo, wingMat);
-        lWing.position.set(0.1, 0, 0);
+        const lWing = new THREE.Mesh(_geo.butterflyWing, wingMat);
+        lWing.position.set(0.11, 0, 0);
         lWingGroup.add(lWing);
         group.add(lWingGroup);
 
-        // right wing
         const rWingGroup = new THREE.Group();
-        const rWing = new THREE.Mesh(wingGeo, wingMat);
-        rWing.position.set(-0.1, 0, 0);
+        const rWing = new THREE.Mesh(_geo.butterflyWing, wingMat);
+        rWing.position.set(-0.11, 0, 0);
         rWingGroup.add(rWing);
         group.add(rWingGroup);
 
         group.userData.lWing = lWingGroup;
         group.userData.rWing = rWingGroup;
-
-        // Give butterflies a subtle glow as they are small
-        group.traverse(c => { if (c.isMesh) { c.castShadow = true; } });
         return group;
-    }
-
-    function createCone() {
-        const group = new THREE.Group();
-        const cone = new THREE.Mesh(new THREE.ConeGeometry(0.3, 0.9, 5), _coneMat);
-        cone.position.set(0, 0.45, 0); group.add(cone);
-        const stripe = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.26, 0.12, 5), _coneStripeMat);
-        stripe.position.set(0, 0.45, 0); group.add(stripe);
-        return group;
-    }
-
-    function createCrate(rng) {
-        const size = 0.6 + rng() * 0.5;
-        const crate = new THREE.Mesh(new THREE.BoxGeometry(size, size, size), _crateMat);
-        crate.position.y = size / 2;
-        return crate;
     }
 
     function createLampPost() {
         const group = new THREE.Group();
-        const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.10, 4.5, 5), _poleMat);
-        pole.position.set(0, 2.25, 0); group.add(pole);
-        const arm = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.05, 1.0), _poleMat);
-        arm.position.set(0, 4.4, 0.45); group.add(arm);
-        const lampGlow = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.12, 0.3), _lampGlowMat);
-        lampGlow.position.set(0, 4.35, 0.9); group.add(lampGlow);
+        const pole = new THREE.Mesh(_geo.pole, _poleMat);
+        pole.position.set(0, 2.25, 0);
+        pole.userData.sharedGeo = true;
+        group.add(pole);
 
-        // Add point light for night time
-        const light = new THREE.PointLight(0xFFEE88, 0.0, 40);
-        light.position.set(0, 4.0, 0.9);
-        group.add(light);
+        const arm = new THREE.Mesh(_geo.lampArm, _poleMat);
+        arm.position.set(0, 4.4, 0.45);
+        arm.userData.sharedGeo = true;
+        group.add(arm);
+
+        const lampGlow = new THREE.Mesh(_geo.lampBulb, _lampGlowMat);
+        lampGlow.position.set(0, 4.35, 0.9);
+        lampGlow.userData.sharedGeo = true;
+        group.add(lampGlow);
+
+        const groundLight = new THREE.Mesh(_geo.lampPool, _lampGroundMat);
+        groundLight.position.set(0, 0.025, 1.1);
+        groundLight.userData.sharedGeo = true;
+        group.add(groundLight);
+
         group.userData.isLamp = true;
-        group.userData.light = light;
         group.userData.glow = lampGlow;
-
+        group.userData.groundLight = groundLight;
         return group;
     }
 
-    // â”€â”€â”€ PARTICLE POOL â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    // ─── PARTICLE POOL (ZERO-ALLOCATION SMOKE) ────────────────────────────────
     function initParticlePool() {
-        const geo = new THREE.SphereGeometry(0.25, 5, 3);
-        const mat = new THREE.MeshBasicMaterial({ color: 0xFFFFFF, transparent: true, opacity: 0.8 });
-        particlePool = { count: CFG.PARTICLE_COUNT, mesh: new THREE.InstancedMesh(geo, mat, CFG.PARTICLE_COUNT), active: new Array(CFG.PARTICLE_COUNT).fill(false), life: new Float32Array(CFG.PARTICLE_COUNT), maxLife: new Float32Array(CFG.PARTICLE_COUNT), positions: [], velocities: [], scales: [], nextIndex: 0 };
-        const dummy = new THREE.Matrix4(); dummy.makeScale(0, 0, 0);
-        for (let i = 0; i < CFG.PARTICLE_COUNT; i++) { particlePool.mesh.setMatrixAt(i, dummy); particlePool.positions.push(new THREE.Vector3()); particlePool.velocities.push(new THREE.Vector3()); particlePool.scales.push(0); }
-        particlePool.mesh.instanceMatrix.needsUpdate = true; scene.add(particlePool.mesh);
+        const geo = new THREE.SphereGeometry(0.28, 6, 4);
+        const mat = new THREE.MeshBasicMaterial({ color: 0xEAEAEA, transparent: true, opacity: 0.42 });
+        const count = CFG.PARTICLE_COUNT;
+        particlePool = {
+            count,
+            mesh: new THREE.InstancedMesh(geo, mat, count),
+            active: new Uint8Array(count),
+            life: new Float32Array(count),
+            maxLife: new Float32Array(count),
+            px: new Float32Array(count),
+            py: new Float32Array(count),
+            pz: new Float32Array(count),
+            vx: new Float32Array(count),
+            vy: new Float32Array(count),
+            vz: new Float32Array(count),
+            nextIndex: 0,
+        };
+        _m4.makeScale(0, 0, 0);
+        for (let i = 0; i < count; i++) {
+            particlePool.mesh.setMatrixAt(i, _m4);
+        }
+        particlePool.mesh.instanceMatrix.needsUpdate = true;
+        particlePool.mesh.frustumCulled = false;
+        scene.add(particlePool.mesh);
     }
-    function spawnParticle(pos, vel) {
-        const pool = particlePool, idx = pool.nextIndex; pool.nextIndex = (pool.nextIndex + 1) % pool.count;
-        pool.active[idx] = true; pool.life[idx] = 1.0; pool.maxLife[idx] = 0.8 + Math.random() * 0.6;
-        pool.positions[idx].copy(pos); pool.velocities[idx].copy(vel); pool.scales[idx] = 0.1;
+
+    function spawnParticle(x, y, z, vx, vy, vz) {
+        const pool = particlePool;
+        const idx = pool.nextIndex;
+        pool.nextIndex = (pool.nextIndex + 1) % pool.count;
+        pool.active[idx] = 1;
+        pool.life[idx] = 1.0;
+        pool.maxLife[idx] = 0.65 + Math.random() * 0.45;
+        pool.px[idx] = x;
+        pool.py[idx] = y;
+        pool.pz[idx] = z;
+        pool.vx[idx] = vx;
+        pool.vy[idx] = vy;
+        pool.vz[idx] = vz;
     }
+
     function updateParticles(dt) {
-        const pool = particlePool, dummy = new THREE.Matrix4(); let anyUpdate = false;
+        const pool = particlePool;
+        let anyUpdate = false;
+        const damp = Math.pow(0.985, dt * 60);
         for (let i = 0; i < pool.count; i++) {
-            if (!pool.active[i]) continue; anyUpdate = true;
+            if (!pool.active[i]) continue;
+            anyUpdate = true;
             pool.life[i] -= dt / pool.maxLife[i];
-            if (pool.life[i] <= 0) { pool.active[i] = false; dummy.makeScale(0, 0, 0); pool.mesh.setMatrixAt(i, dummy); continue; }
-            pool.positions[i].add(pool.velocities[i].clone().multiplyScalar(dt)); pool.positions[i].y += dt * 1.5;
+            if (pool.life[i] <= 0) {
+                pool.active[i] = 0;
+                _m4.makeScale(0, 0, 0);
+                pool.mesh.setMatrixAt(i, _m4);
+                continue;
+            }
+            pool.px[i] += pool.vx[i] * dt;
+            pool.py[i] += pool.vy[i] * dt + dt * 1.2;
+            pool.pz[i] += pool.vz[i] * dt;
+            pool.vx[i] *= damp;
+            pool.vz[i] *= damp;
+
             const lifeRatio = pool.life[i];
-            const scale = lifeRatio > 0.85 ? 0.1 + ((1.0 - lifeRatio) / 0.15) * 1.4 : lifeRatio / 0.85 * 1.5;
-            pool.scales[i] = scale; pool.velocities[i].multiplyScalar(0.985);
-            dummy.makeScale(scale, scale, scale); dummy.setPosition(pool.positions[i]); pool.mesh.setMatrixAt(i, dummy);
+            const scale = lifeRatio > 0.8 ? 0.2 + ((1.0 - lifeRatio) / 0.2) * 1.0 : (lifeRatio / 0.8) * 1.2;
+            _m4.makeScale(scale, scale, scale);
+            _m4.setPosition(pool.px[i], pool.py[i], pool.pz[i]);
+            pool.mesh.setMatrixAt(i, _m4);
         }
         if (anyUpdate) pool.mesh.instanceMatrix.needsUpdate = true;
     }
-    function emitSmoke(isHeavy) {
+
+    function emitSmoke(isDrifting, isBurnout) {
         const v = vehicle;
-        const fwd = new THREE.Vector3(Math.sin(v.heading), 0, Math.cos(v.heading));
-        const right = new THREE.Vector3(Math.cos(v.heading), 0, -Math.sin(v.heading));
-        const rearL = v.pos.clone().add(fwd.clone().multiplyScalar(-1.5)).add(right.clone().multiplyScalar(-1.0)); rearL.y = 0.15;
-        const rearR = v.pos.clone().add(fwd.clone().multiplyScalar(-1.5)).add(right.clone().multiplyScalar(1.0)); rearR.y = 0.15;
-        const exhaust = v.pos.clone().add(fwd.clone().multiplyScalar(-2.3)); exhaust.y = 0.22;
+        const fwdX = Math.sin(v.heading);
+        const fwdZ = Math.cos(v.heading);
+        const rightX = Math.cos(v.heading);
+        const rightZ = -Math.sin(v.heading);
 
-        // Increased smoke density for consistent trail (Denser for 4K)
-        let rate = isHeavy ? Math.min(12, Math.floor(Math.abs(v.slipAngle) * 30)) : 6;
-        if (v.speed < 0.5) rate = 0; // Don't smoke if practically stationary
+        const rearLX = v.pos.x - fwdX * 1.45 - rightX * 0.98;
+        const rearLZ = v.pos.z - fwdZ * 1.45 - rightZ * 0.98;
+        const rearRX = v.pos.x - fwdX * 1.45 + rightX * 0.98;
+        const rearRZ = v.pos.z - fwdZ * 1.45 + rightZ * 0.98;
 
-        for (let i = 0; i < rate; i++) {
-            const baseVel = v.vel.clone().multiplyScalar(-0.15); baseVel.y = 0.5 + Math.random() * 0.8;
-            baseVel.x += (Math.random() - 0.5) * 2.0; baseVel.z += (Math.random() - 0.5) * 2.0;
-            if (isHeavy || Math.random() > 0.5) {
-                const sp = i % 2 === 0 ? rearL.clone() : rearR.clone();
-                sp.x += (Math.random() - 0.5) * 0.5; sp.z += (Math.random() - 0.5) * 0.5;
-                spawnParticle(sp, baseVel);
-            } else {
-                const sp = exhaust.clone();
-                sp.x += (Math.random() - 0.5) * 0.3; sp.z += (Math.random() - 0.5) * 0.3;
-                baseVel.multiplyScalar(0.6); spawnParticle(sp, baseVel);
-            }
+        const count = isDrifting ? 2 : (isBurnout ? 1 : 0);
+        for (let i = 0; i < count; i++) {
+            const useLeft = i % 2 === 0;
+            const sx = (useLeft ? rearLX : rearRX) + (Math.random() - 0.5) * 0.35;
+            const sz = (useLeft ? rearLZ : rearRZ) + (Math.random() - 0.5) * 0.35;
+            const vx = -v.vel.x * 0.1 + (Math.random() - 0.5) * 1.2;
+            const vy = 0.4 + Math.random() * 0.5;
+            const vz = -v.vel.z * 0.1 + (Math.random() - 0.5) * 1.2;
+            spawnParticle(sx, 0.15, sz, vx, vy, vz);
         }
     }
 
-    // â”€â”€â”€ INPUT â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    // ─── INPUT ────────────────────────────────────────────────────────────────
     function setupInput() {
-        document.addEventListener('keydown', e => {
+        document.addEventListener('keydown', (e) => {
+            if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
             if (e.repeat) return;
-            switch (e.code) { case 'ArrowUp': case 'KeyW': input.up = true; break; case 'ArrowDown': case 'KeyS': input.down = true; break; case 'ArrowLeft': case 'KeyA': input.left = true; break; case 'ArrowRight': case 'KeyD': input.right = true; break; case 'Space': input.handbrake = true; break; }
-            if (!gameStarted && (input.up || input.down || input.left || input.right)) { gameStarted = true; initAudio(); window.parent.postMessage({ type: 'gameStarted' }, '*'); }
+            switch (e.code) {
+                case 'ArrowUp': case 'KeyW': input.up = true; break;
+                case 'ArrowDown': case 'KeyS': input.down = true; break;
+                case 'ArrowLeft': case 'KeyA': input.left = true; break;
+                case 'ArrowRight': case 'KeyD': input.right = true; break;
+                case 'Space': input.handbrake = true; break;
+            }
             playUIClick();
         });
-        document.addEventListener('keyup', e => {
-            switch (e.code) { case 'ArrowUp': case 'KeyW': input.up = false; break; case 'ArrowDown': case 'KeyS': input.down = false; break; case 'ArrowLeft': case 'KeyA': input.left = false; break; case 'ArrowRight': case 'KeyD': input.right = false; break; case 'Space': input.handbrake = false; break; }
+        document.addEventListener('keyup', (e) => {
+            switch (e.code) {
+                case 'ArrowUp': case 'KeyW': input.up = false; break;
+                case 'ArrowDown': case 'KeyS': input.down = false; break;
+                case 'ArrowLeft': case 'KeyA': input.left = false; break;
+                case 'ArrowRight': case 'KeyD': input.right = false; break;
+                case 'Space': input.handbrake = false; break;
+            }
         });
     }
 
-    // ─── MOBILE CONTROL (PeerJS + UI) ──────────────────────────────────────────
-    window.setControlMode = function (mode) {
-        const btnMotion = document.getElementById('tab-motion');
-        const btnMobile = document.getElementById('tab-mobile');
-        const uiMotion = document.getElementById('ui-motion');
-        const uiMobile = document.getElementById('ui-mobile');
-
-        if (mode === 'motion') {
-            btnMotion.classList.add('active');
-            btnMobile.classList.remove('active');
-            uiMotion.style.display = 'block';
-            uiMobile.style.display = 'none';
-
-            mobileControl.enabled = false;
-        } else if (mode === 'mobile') {
-            btnMobile.classList.add('active');
-            btnMotion.classList.remove('active');
-            uiMobile.style.display = 'block';
-            uiMotion.style.display = 'none';
-
-            // Disable hand tracking if it was running
-            const handBtn = document.getElementById('hand-tracking-btn');
-            if (handTracking.enabled && handBtn) {
-                handBtn.click(); // turn it off safely
-            }
-
-            mobileControl.enabled = true;
-
-            if (!gameStarted) {
-                gameStarted = true;
-                initAudio();
-                sendMessageToFlutter({ type: 'gameStarted' });
-            }
-        }
-    };
-
+    // ─── LEADERBOARD & REAL-TIME SYNC ─────────────────────────────────────────
     function getDriverIdentity() {
         let user = null;
         try {
@@ -1693,6 +1646,15 @@
         };
     }
 
+    function updateOnlinePill(count) {
+        const pill = document.getElementById('live-online-pill');
+        const countEl = document.getElementById('live-online-count');
+        if (pill && countEl && typeof count === 'number') {
+            pill.style.display = 'inline-flex';
+            countEl.textContent = `${Math.max(1, count)} online`;
+        }
+    }
+
     function renderLeaderboardRows(rows, modeLabel) {
         const container = document.getElementById('leaderboard-rows');
         const modeTag = document.getElementById('lb-mode-tag');
@@ -1705,7 +1667,7 @@
             emptyRow.className = 'lb-row';
             const label = document.createElement('span');
             label.className = 'lb-name';
-            label.textContent = 'Start driving to set a record!';
+            label.textContent = 'Drive to set the first record!';
             emptyRow.appendChild(label);
             container.appendChild(emptyRow);
             return;
@@ -1737,10 +1699,73 @@
             const res = await fetch(`${base}/api/leaderboard`);
             if (res.ok) {
                 const data = await res.json();
-                renderLeaderboardRows(data.leaderboard || [], mobileControl.mode === 'socketio' ? 'LIVE' : 'DB');
+                renderLeaderboardRows(data.leaderboard || [], mobileControl.mode === 'socketio' ? 'LIVE' : 'NEON');
+                if (typeof data.activeDrivers === 'number') {
+                    updateOnlinePill(data.activeDrivers);
+                }
             }
         } catch (err) {
             console.warn('Leaderboard fetch failed:', err);
+        }
+    };
+
+    async function syncScoreToDB(force = false) {
+        if (!gameStarted) return;
+        const dist = Math.round(vehicle.distTravelled);
+        if (!force && dist <= lastSyncedBestDistance && lastSyncedBestDistance >= 0) return;
+        lastSyncedBestDistance = Math.max(lastSyncedBestDistance, dist);
+
+        const identity = getDriverIdentity();
+        try {
+            const res = await fetch('/api/leaderboard', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    userId: identity.userId,
+                    guestId: identity.guestId,
+                    name: identity.name,
+                    distance: dist,
+                    topSpeed: maxTopSpeedReached,
+                }),
+            });
+            if (res.ok) {
+                const data = await res.json();
+                if (Array.isArray(data.leaderboard)) {
+                    renderLeaderboardRows(data.leaderboard, mobileControl.mode === 'socketio' ? 'LIVE' : 'NEON');
+                }
+                if (typeof data.activeDrivers === 'number') {
+                    updateOnlinePill(data.activeDrivers);
+                }
+            }
+        } catch {}
+    }
+
+    // ─── MOBILE CONTROL (Socket.IO Primary + Hardened PeerJS Fallback) ────────
+    window.setControlMode = function (mode, skipAutoStart = false) {
+        const btnMotion = document.getElementById('tab-motion');
+        const btnMobile = document.getElementById('tab-mobile');
+        const uiMotion = document.getElementById('ui-motion');
+        const uiMobile = document.getElementById('ui-mobile');
+
+        if (mode === 'motion') {
+            btnMotion.classList.add('active');
+            btnMobile.classList.remove('active');
+            uiMotion.style.display = 'block';
+            uiMobile.style.display = 'none';
+            mobileControl.enabled = false;
+        } else if (mode === 'mobile') {
+            btnMobile.classList.add('active');
+            btnMotion.classList.remove('active');
+            uiMobile.style.display = 'block';
+            uiMotion.style.display = 'none';
+
+            const handBtn = document.getElementById('hand-tracking-btn');
+            if (handTracking.enabled && handBtn) handBtn.click();
+
+            mobileControl.enabled = true;
+            if (!skipAutoStart && !gameStarted) {
+                window.start3DGame();
+            }
         }
     };
 
@@ -1750,11 +1775,25 @@
             text: mobileUrl,
             width: 128,
             height: 128,
-            colorDark: "#000000",
-            colorLight: "transparent",
-            correctLevel: QRCode.CorrectLevel.L
+            colorDark: '#000000',
+            colorLight: 'transparent',
+            correctLevel: QRCode.CorrectLevel.L,
         });
         qrContainer.style.display = 'block';
+
+        const copyBtn = document.getElementById('copy-mobile-link-btn');
+        if (copyBtn) {
+            copyBtn.style.display = 'inline-block';
+            copyBtn.onclick = async () => {
+                try {
+                    await navigator.clipboard.writeText(mobileUrl);
+                    copyBtn.textContent = 'Copied!';
+                    setTimeout(() => { copyBtn.textContent = 'Copy Controller Link'; }, 1500);
+                } catch {
+                    window.prompt('Open this URL on your phone:', mobileUrl);
+                }
+            };
+        }
     }
 
     async function resolveRealtimeServer() {
@@ -1768,7 +1807,7 @@
         }
         try {
             const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(), 1500);
+            const timer = setTimeout(() => controller.abort(), 900);
             const res = await fetch('/api/config', { signal: controller.signal });
             clearTimeout(timer);
             if (res.ok) {
@@ -1817,7 +1856,6 @@
         const fallbackTimer = setTimeout(() => {
             if (!socket.connected && !fellBackToPeer && typeof Peer !== 'undefined') {
                 fellBackToPeer = true;
-                console.warn('Socket.IO connect timeout; falling back to PeerJS.');
                 socket.disconnect();
                 startPeerJSHost(qrContainer, qrcodeElement, statusText, statusDot);
             }
@@ -1837,7 +1875,7 @@
 
                 if (resp.controllerConnected) {
                     mobileControl.connected = true;
-                    statusText.textContent = "Connected (Live Relay)";
+                    statusText.textContent = 'Connected (Live Relay)';
                     statusDot.classList.add('active');
                     qrContainer.style.display = 'none';
                 } else {
@@ -1851,7 +1889,7 @@
 
         socket.on('controller:connected', () => {
             mobileControl.connected = true;
-            statusText.textContent = "Connected (Live Relay)";
+            statusText.textContent = 'Connected (Live Relay)';
             statusDot.classList.add('active');
             qrContainer.style.display = 'none';
         });
@@ -1871,12 +1909,7 @@
         });
 
         socket.on('stats:online', (stats) => {
-            const pill = document.getElementById('live-online-pill');
-            const countEl = document.getElementById('live-online-count');
-            if (pill && countEl && stats && typeof stats.online === 'number') {
-                pill.style.display = 'inline-flex';
-                countEl.textContent = `${stats.online} online`;
-            }
+            if (stats && typeof stats.online === 'number') updateOnlinePill(stats.online);
         });
 
         socket.on('leaderboard:update', (payload) => {
@@ -1889,12 +1922,15 @@
             mobileControl.connected = false;
             mobileControl.steerValue = 0;
             statusDot.classList.remove('active');
-            statusText.textContent = "Reconnecting relay...";
+            statusText.textContent = 'Reconnecting relay...';
         });
     }
 
     function startPeerJSHost(qrContainer, qrcodeElement, statusText, statusDot) {
-        if (typeof Peer === 'undefined') return;
+        if (typeof Peer === 'undefined') {
+            statusText.textContent = 'Controller offline (use WASD/Arrows)';
+            return;
+        }
         mobileControl.mode = 'peerjs';
 
         mobileControl.peer = new Peer({
@@ -1909,7 +1945,7 @@
         });
 
         mobileControl.peer.on('open', (id) => {
-            statusText.textContent = "Waiting for connection...";
+            statusText.textContent = 'Waiting for phone scan...';
             const loc = window.location;
             const mobileUrl = `${loc.protocol}//${loc.host}/mobile.html?p=${id}`;
             renderQRCode(qrContainer, qrcodeElement, mobileUrl);
@@ -1919,15 +1955,13 @@
             mobileControl.conn = conn;
             mobileControl.connected = true;
 
-            statusText.textContent = "Connected";
+            statusText.textContent = 'Connected';
             statusDot.classList.add('active');
             qrContainer.style.display = 'none';
 
             conn.on('data', (data) => {
                 if (data && data.type === 'control') {
-                    // steer: -1 to 1 (left to right) -> game input mapping
-                    // our game input: left=1 steerSpeed vs right=-1 steerSpeed.
-                    mobileControl.steerValue = data.steer * 15.0; // scale up to match steer logic
+                    mobileControl.steerValue = data.steer * 15.0;
                     mobileControl.gear = typeof data.gear === 'number' ? data.gear : 0;
                 }
             });
@@ -1935,15 +1969,14 @@
             conn.on('close', () => {
                 mobileControl.connected = false;
                 mobileControl.steerValue = 0;
-
-                statusText.textContent = "Waiting for connection...";
+                statusText.textContent = 'Waiting for phone scan...';
                 statusDot.classList.remove('active');
                 qrContainer.style.display = 'block';
             });
         });
 
         mobileControl.peer.on('disconnected', () => {
-            statusText.textContent = "Reconnecting P2P...";
+            statusText.textContent = 'Reconnecting P2P...';
             setTimeout(() => {
                 if (mobileControl.peer && !mobileControl.peer.destroyed && mobileControl.peer.disconnected) {
                     mobileControl.peer.reconnect();
@@ -1953,11 +1986,11 @@
 
         mobileControl.peer.on('error', (err) => {
             console.error('PeerHost error:', err);
-            statusText.textContent = "Peer network error";
+            statusText.textContent = 'P2P error (use keyboard or retry)';
         });
     }
 
-    // ─── HAND TRACKING ─────────────────────────────────────────────────────────
+    // ─── HAND TRACKING ────────────────────────────────────────────────────────
     function initHandTracking() {
         const videoElement = document.getElementsByClassName('input-video')[0];
         const canvasElement = document.getElementsByClassName('output-canvas')[0];
@@ -1972,17 +2005,16 @@
         handTracking.canvas = canvasElement;
         handTracking.ctx = canvasElement.getContext('2d');
 
+        if (typeof Hands === 'undefined') return;
         const hands = new Hands({
-            locateFile: (file) => {
-                return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
-            }
+            locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`,
         });
 
         hands.setOptions({
             maxNumHands: 2,
-            modelComplexity: 1,
+            modelComplexity: 0, // Faster inference for smooth framerate alongside 3D rendering
             minDetectionConfidence: 0.5,
-            minTrackingConfidence: 0.5
+            minTrackingConfidence: 0.5,
         });
 
         hands.onResults(onHandResults);
@@ -1996,8 +2028,8 @@
                             onFrame: async () => {
                                 await hands.send({ image: videoElement });
                             },
-                            width: 640,
-                            height: 480
+                            width: 320,
+                            height: 240,
                         });
                     }
                     await handTracking.camera.start();
@@ -2008,11 +2040,7 @@
                     statusText.textContent = 'Tracking Active';
                     statusDot.classList.add('active');
 
-                    if (!gameStarted) {
-                        gameStarted = true;
-                        initAudio();
-                        sendMessageToFlutter({ type: 'gameStarted' });
-                    }
+                    if (!gameStarted) window.start3DGame();
                 } catch (err) {
                     console.error('Camera failed:', err);
                     statusText.textContent = 'Camera Error';
@@ -2041,8 +2069,6 @@
 
         if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
             handTracking.handDetected = true;
-
-            // Draw landmarks for all detected hands
             for (const landmarks of results.multiHandLandmarks) {
                 ctx.fillStyle = '#10B981';
                 for (const landmark of landmarks) {
@@ -2053,26 +2079,17 @@
             }
 
             if (results.multiHandLandmarks.length >= 2) {
-                // Steering Wheel Logic (Two Hands)
-                // Sort by X to identify Left and Right hands (x=0 is screen left)
                 const sortedHands = [...results.multiHandLandmarks].sort((a, b) => a[9].x - b[9].x);
                 const leftHand = sortedHands[0][9];
                 const rightHand = sortedHands[1][9];
-
                 const dx = rightHand.x - leftHand.x;
                 const dy = rightHand.y - leftHand.y;
-
-                // dy > 0 means right hand is lower than left hand (steering right)
-                // Inverted: dy > 0 now steers Left again (positive value in game)
                 handTracking.steerValue = -(dy / Math.max(dx, 0.1)) * 15.0;
                 handTracking.lastX = (leftHand.x + rightHand.x) / 2;
             } else {
-                // One Hand Logic
                 const landmarks = results.multiHandLandmarks[0];
                 const x = landmarks[9].x;
                 handTracking.lastX = x;
-
-                // Inverted: (0.5 - x) instead of (x - 0.5) to flip steering back
                 handTracking.steerValue = (0.5 - x) * 15.0;
             }
         } else {
@@ -2081,74 +2098,112 @@
         ctx.restore();
     }
 
-    // â”€â”€â”€ AUDIO â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    // ─── AUDIO ────────────────────────────────────────────────────────────────
     function initAudio() {
         if (audioCtx) return;
         try {
             audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-            engineOsc = audioCtx.createOscillator(); engineOsc.type = 'sawtooth'; engineOsc.frequency.value = 45;
-            const ef = audioCtx.createBiquadFilter(); ef.type = 'lowpass'; ef.frequency.value = 180;
-            engineGain = audioCtx.createGain(); engineGain.gain.value = 0.06;
-            engineOsc.connect(ef); ef.connect(engineGain); engineGain.connect(audioCtx.destination); engineOsc.start();
-            const bs = audioCtx.sampleRate * 2, nb = audioCtx.createBuffer(1, bs, audioCtx.sampleRate), d = nb.getChannelData(0);
+            engineOsc = audioCtx.createOscillator();
+            engineOsc.type = 'sawtooth';
+            engineOsc.frequency.value = 45;
+            const ef = audioCtx.createBiquadFilter();
+            ef.type = 'lowpass';
+            ef.frequency.value = 180;
+            engineGain = audioCtx.createGain();
+            engineGain.gain.value = 0.05;
+            engineOsc.connect(ef);
+            ef.connect(engineGain);
+            engineGain.connect(audioCtx.destination);
+            engineOsc.start();
+
+            const bs = audioCtx.sampleRate * 2;
+            const nb = audioCtx.createBuffer(1, bs, audioCtx.sampleRate);
+            const d = nb.getChannelData(0);
             for (let i = 0; i < bs; i++) d[i] = Math.random() * 2 - 1;
-            driftNoiseNode = audioCtx.createBufferSource(); driftNoiseNode.buffer = nb; driftNoiseNode.loop = true;
-            const df = audioCtx.createBiquadFilter(); df.type = 'bandpass'; df.frequency.value = 700; df.Q.value = 0.5;
-            driftGain = audioCtx.createGain(); driftGain.gain.value = 0;
-            driftNoiseNode.connect(df); df.connect(driftGain); driftGain.connect(audioCtx.destination); driftNoiseNode.start();
-        } catch (e) { console.warn('Audio init failed:', e); }
+            driftNoiseNode = audioCtx.createBufferSource();
+            driftNoiseNode.buffer = nb;
+            driftNoiseNode.loop = true;
+            const df = audioCtx.createBiquadFilter();
+            df.type = 'bandpass';
+            df.frequency.value = 700;
+            df.Q.value = 0.5;
+            driftGain = audioCtx.createGain();
+            driftGain.gain.value = 0;
+            driftNoiseNode.connect(df);
+            df.connect(driftGain);
+            driftGain.connect(audioCtx.destination);
+            driftNoiseNode.start();
+        } catch (e) {
+            console.warn('Audio init failed:', e);
+        }
     }
+
     function updateAudio() {
         if (!audioCtx) return;
         const sn = Math.abs(vehicle.speed) / CFG.TOP_SPEED;
-        if (engineOsc) { engineOsc.frequency.value = 45 + sn * 160; engineGain.gain.value = 0.03 + sn * 0.09; }
-        if (driftGain) { driftGain.gain.linearRampToValueAtTime((vehicle.isDrifting ? Math.min(Math.abs(vehicle.slipAngle) * 1.5, 1.0) : 0) * 0.12, audioCtx.currentTime + 0.05); }
-    }
-    function playUIClick() {
-        if (!audioCtx) return;
-        try { const o = audioCtx.createOscillator(); o.type = 'sine'; o.frequency.value = 600; const g = audioCtx.createGain(); g.gain.value = 0.04; g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.08); o.connect(g); g.connect(audioCtx.destination); o.start(); o.stop(audioCtx.currentTime + 0.08); } catch (e) { }
+        if (engineOsc) {
+            engineOsc.frequency.value = 45 + sn * 155;
+            engineGain.gain.value = 0.025 + sn * 0.08;
+        }
+        if (driftGain) {
+            driftGain.gain.linearRampToValueAtTime(
+                (vehicle.isDrifting ? Math.min(Math.abs(vehicle.slipAngle) * 1.5, 1.0) : 0) * 0.12,
+                audioCtx.currentTime + 0.05
+            );
+        }
     }
 
-    // ─── PHYSICS ──────────────────────────────────────────────────────────────────
+    function playUIClick() {
+        if (!audioCtx) return;
+        try {
+            const o = audioCtx.createOscillator();
+            o.type = 'sine';
+            o.frequency.value = 600;
+            const g = audioCtx.createGain();
+            g.gain.value = 0.04;
+            g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.08);
+            o.connect(g);
+            g.connect(audioCtx.destination);
+            o.start();
+            o.stop(audioCtx.currentTime + 0.08);
+        } catch {}
+    }
+
+    // ─── PHYSICS ──────────────────────────────────────────────────────────────
     function fixedUpdate(dt) {
-        const v = vehicle, fwdX = Math.sin(v.heading), fwdZ = Math.cos(v.heading), rightX = Math.cos(v.heading), rightZ = -Math.sin(v.heading);
+        const v = vehicle;
+        v.prevPos.copy(v.pos);
+        v.prevHeading = v.heading;
+
+        const fwdX = Math.sin(v.heading);
+        const fwdZ = Math.cos(v.heading);
+        const rightX = Math.cos(v.heading);
+        const rightZ = -Math.sin(v.heading);
 
         let steerInput = 0;
         let isAccelerating = false;
         let isBraking = false;
 
-        if (handTracking.enabled) {
+        // Keyboard always works alongside mobile/motion so testing & desktop play are seamless
+        const hasKeyInput = input.up || input.down || input.left || input.right || input.handbrake;
+
+        if (handTracking.enabled && !hasKeyInput) {
             if (handTracking.handDetected) {
-                // Auto drive straight + Hand steering
                 isAccelerating = true;
                 steerInput = Math.max(-1, Math.min(1, handTracking.steerValue));
-            } else {
-                // Hand Lost -> Stop the car
-                if (v.speed > 0.1 && (v.vel.x * fwdX + v.vel.z * fwdZ) > 0) {
-                    isBraking = true;
-                } else {
-                    v.vel.x = 0; v.vel.z = 0; v.speed = 0;
-                }
-            }
-        } else if (mobileControl.enabled) {
-            if (mobileControl.connected) {
-                if (mobileControl.gear > 0) {
-                    isAccelerating = true;
-                } else {
-                    // Park/Gear 0 -> Brake if moving forward, else stop
-                    if (v.speed > 0.1 && (v.vel.x * fwdX + v.vel.z * fwdZ) > 0) {
-                        isBraking = true;
-                    } else {
-                        v.vel.x = 0; v.vel.z = 0; v.speed = 0;
-                    }
-                }
-                steerInput = Math.max(-1, Math.min(1, mobileControl.steerValue));
             } else {
                 if (v.speed > 0.1 && (v.vel.x * fwdX + v.vel.z * fwdZ) > 0) isBraking = true;
                 else { v.vel.x = 0; v.vel.z = 0; v.speed = 0; }
             }
-        } else {
-            // Standard keyboard control
+        } else if (mobileControl.enabled && mobileControl.connected && !hasKeyInput) {
+            if (mobileControl.gear > 0) {
+                isAccelerating = true;
+            } else {
+                if (v.speed > 0.1 && (v.vel.x * fwdX + v.vel.z * fwdZ) > 0) isBraking = true;
+                else { v.vel.x = 0; v.vel.z = 0; v.speed = 0; }
+            }
+            steerInput = Math.max(-1, Math.min(1, mobileControl.steerValue));
+        } else if (hasKeyInput || !mobileControl.enabled || !mobileControl.connected) {
             if (input.left) steerInput = 1;
             if (input.right) steerInput = -1;
             isAccelerating = input.up;
@@ -2156,40 +2211,69 @@
         }
 
         let currentTopSpeed = CFG.TOP_SPEED;
-        if (mobileControl.enabled && mobileControl.connected) {
+        if (mobileControl.enabled && mobileControl.connected && !hasKeyInput) {
             if (mobileControl.gear === 1) currentTopSpeed *= 0.33;
             else if (mobileControl.gear === 2) currentTopSpeed *= 0.66;
-            else if (mobileControl.gear === 3) currentTopSpeed *= 1.0;
         }
 
-        if (isAccelerating) { const ac = 1.0 - (v.speed / currentTopSpeed) * 0.6; v.vel.x += fwdX * CFG.ACCEL * ac * dt; v.vel.z += fwdZ * CFG.ACCEL * ac * dt; }
-        if (isBraking) { v.vel.x -= fwdX * CFG.BRAKE * dt; v.vel.z -= fwdZ * CFG.BRAKE * dt; }
+        if (isAccelerating) {
+            const ac = 1.0 - (v.speed / currentTopSpeed) * 0.6;
+            v.vel.x += fwdX * CFG.ACCEL * ac * dt;
+            v.vel.z += fwdZ * CFG.ACCEL * ac * dt;
+        }
+        if (isBraking) {
+            v.vel.x -= fwdX * CFG.BRAKE * dt;
+            v.vel.z -= fwdZ * CFG.BRAKE * dt;
+        }
 
         const speedRatio = Math.min(v.speed / CFG.TOP_SPEED, 1.0);
         let steerSpeed = CFG.STEER_SPEED * (1.0 - speedRatio * 0.55) + CFG.STEER_SPEED_HIGH * speedRatio * 0.55;
+        if (handTracking.enabled && handTracking.handDetected && !hasKeyInput) steerSpeed *= 2.0;
 
-        if (handTracking.enabled && handTracking.handDetected) steerSpeed *= 2.0;
+        if (steerInput !== 0 && v.speed > 0.3) {
+            v.angularVel += steerInput * steerSpeed * dt;
+        }
+        v.angularVel *= CFG.ANGULAR_DAMP;
+        v.heading += v.angularVel * dt;
 
-        if (steerInput !== 0 && v.speed > 0.3) v.angularVel += steerInput * steerSpeed * dt;
-        v.angularVel *= CFG.ANGULAR_DAMP; v.heading += v.angularVel * dt;
-        const forwardSpeed = v.vel.x * fwdX + v.vel.z * fwdZ, lateralSpeed = v.vel.x * rightX + v.vel.z * rightZ;
+        const forwardSpeed = v.vel.x * fwdX + v.vel.z * fwdZ;
+        const lateralSpeed = v.vel.x * rightX + v.vel.z * rightZ;
         v.slipAngle = Math.abs(forwardSpeed) > 0.1 ? Math.atan2(lateralSpeed, Math.abs(forwardSpeed)) : 0;
+
         const handbraking = input.handbrake && v.speed > 1.5;
         v.isDrifting = (Math.abs(v.slipAngle) > CFG.DRIFT_THRESHOLD && v.speed > 2) || handbraking;
+        v.isBrakingVisual = isBraking || handbraking || (v.speed < 0.1 && !isAccelerating);
+
         const gripFactor = handbraking ? CFG.HANDBRAKE_GRIP : (v.isDrifting ? CFG.GRIP_DRIFT : CFG.GRIP_NORMAL);
         v.vel.x = fwdX * forwardSpeed + rightX * lateralSpeed * gripFactor;
         v.vel.z = fwdZ * forwardSpeed + rightZ * lateralSpeed * gripFactor;
-        if (handbraking) { v.vel.x *= 0.995; v.vel.z *= 0.995; }
-        v.vel.x *= CFG.DRAG; v.vel.z *= CFG.DRAG;
+        if (handbraking) {
+            v.vel.x *= 0.995;
+            v.vel.z *= 0.995;
+        }
+        v.vel.x *= CFG.DRAG;
+        v.vel.z *= CFG.DRAG;
         v.speed = Math.sqrt(v.vel.x * v.vel.x + v.vel.z * v.vel.z);
-        if (v.speed > currentTopSpeed) { const r = currentTopSpeed / v.speed; v.vel.x *= r; v.vel.z *= r; v.speed = currentTopSpeed; }
-        v.pos.x += v.vel.x * dt; v.pos.z += v.vel.z * dt;
+
+        if (v.speed > currentTopSpeed) {
+            const r = currentTopSpeed / v.speed;
+            v.vel.x *= r;
+            v.vel.z *= r;
+            v.speed = currentTopSpeed;
+        }
+
+        v.pos.x += v.vel.x * dt;
+        v.pos.z += v.vel.z * dt;
         v.distTravelled += v.speed * dt;
-        v.bodyRoll += (-steerInput * Math.min(v.speed * 0.015, 0.08) - v.bodyRoll) * 6 * dt;
-        v.bodyPitch += (((isBraking ? 0.04 : 0) + (isAccelerating ? -0.02 : 0)) - v.bodyPitch) * 5 * dt;
-        const isBurnout = isAccelerating && v.speed < 2 && v.speed > 0.1;
-        if (v.speed > 0.5) {
-            emitSmoke(true);
+
+        // Suspension body roll & pitch + front wheel visual steering angle
+        v.bodyRoll += (-steerInput * Math.min(v.speed * 0.015, 0.09) - v.bodyRoll) * 8 * dt;
+        v.bodyPitch += (((isBraking ? 0.045 : 0) + (isAccelerating ? -0.025 : 0)) - v.bodyPitch) * 7 * dt;
+        v.visualSteer += (steerInput * 0.42 - v.visualSteer) * 14 * dt;
+
+        const isBurnout = isAccelerating && v.speed < 2.2 && v.speed > 0.1;
+        if (v.isDrifting || isBurnout) {
+            emitSmoke(v.isDrifting, isBurnout);
         }
 
         const displaySpeed = Math.round(v.speed * 5);
@@ -2201,8 +2285,9 @@
             sendMessageToFlutter({ type: 'gameState', speed: Math.round(v.speed * 10), drifting: v.isDrifting });
         }
 
-        if (gameStarted && v.distTravelled >= 20) {
-            if (mobileControl.socket && mobileControl.socket.connected && nowMs - lastLeaderboardEmitAt >= 3000) {
+        if (gameStarted) {
+            if (v.speed > 0.4) wasMovingForSave = true;
+            if (mobileControl.socket && mobileControl.socket.connected && v.distTravelled >= 10 && nowMs - lastLeaderboardEmitAt >= 2500) {
                 lastLeaderboardEmitAt = nowMs;
                 const identity = getDriverIdentity();
                 mobileControl.socket.emit('score:update', {
@@ -2214,163 +2299,200 @@
                 });
             } else if (
                 mobileControl.mode !== 'socketio' &&
-                nowMs - lastDbLeaderboardSyncAt >= 15000 &&
-                v.distTravelled - lastSyncedBestDistance >= 50
+                v.distTravelled >= 10 &&
+                ((nowMs - lastDbLeaderboardSyncAt >= 5000 && v.distTravelled > lastSyncedBestDistance + 10) ||
+                 (wasMovingForSave && v.speed <= 0.15 && nowMs - lastDbLeaderboardSyncAt >= 1500))
             ) {
+                wasMovingForSave = false;
                 lastDbLeaderboardSyncAt = nowMs;
-                lastSyncedBestDistance = v.distTravelled;
-                const identity = getDriverIdentity();
-                fetch('/api/leaderboard', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        userId: identity.userId,
-                        guestId: identity.guestId,
-                        name: identity.name,
-                        distance: Math.round(v.distTravelled),
-                        topSpeed: maxTopSpeedReached,
-                    }),
-                }).catch(() => {});
+                syncScoreToDB(false);
             }
         }
     }
 
-    // â”€â”€â”€ RENDER UPDATE â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    // ─── RENDER UPDATE (INTERPOLATED & ZERO-ALLOC) ────────────────────────────
     let worldUpdateTimer = 0;
-    function updateVisuals(dt) {
+    function updateVisuals(dt, alpha) {
         const v = vehicle;
-
-        // Calculate Day/Night Transition (looping)
-        const CYCLE_LENGTH = 2000;
-        cyclePhase = (v.distTravelled % CYCLE_LENGTH) / CYCLE_LENGTH;
-
-        if (cyclePhase < 0.4) {
-            dayNightRatio = 0.0;
-        } else if (cyclePhase < 0.5) {
-            dayNightRatio = (cyclePhase - 0.4) / 0.1;
-        } else if (cyclePhase < 0.9) {
-            dayNightRatio = 1.0;
-        } else {
-            dayNightRatio = 1.0 - ((cyclePhase - 0.9) / 0.1);
-        }
-
-        carGroup.position.set(v.pos.x, 0, v.pos.z); carGroup.rotation.y = v.heading;
-        carGroup.rotation.z = v.bodyRoll; carGroup.rotation.x = v.bodyPitch;
-        const wr = v.speed * dt * 5; wheels.forEach(w => { w.children[0].rotation.x += wr; w.children[1].rotation.x += wr; });
         const time = clock.getElapsedTime();
 
-        // Headlights fade in with night
-        const hlBase = dayNightRatio * 3.0; // max intensity at night
-        const hl = hlBase > 0.1 ? (v.isDrifting ? hlBase + Math.sin(time * 20) * 0.3 : hlBase) : 0;
-        headlightL.intensity = hl; headlightR.intensity = hl;
-        const gs = hlBase > 0.1 ? (2.5 + (v.isDrifting ? Math.sin(time * 15) * 0.5 : 0)) * dayNightRatio : 0.001;
-        headlightGlowL.scale.set(gs, gs, 1); headlightGlowR.scale.set(gs, gs, 1);
+        // Sub-frame physics interpolation eliminates 60/120/144Hz stutter
+        v.renderPos.lerpVectors(v.prevPos, v.pos, alpha);
+        v.renderHeading = lerpAngle(v.prevHeading, v.heading, alpha);
 
-        // Update active streetlights
-        for (const [key, cellData] of worldObjects) {
-            const meshes = cellData.meshes || (Array.isArray(cellData) ? cellData : []);
+        const CYCLE_LENGTH = 2000;
+        cyclePhase = (v.distTravelled % CYCLE_LENGTH) / CYCLE_LENGTH;
+        if (cyclePhase < 0.4) dayNightRatio = 0.0;
+        else if (cyclePhase < 0.5) dayNightRatio = (cyclePhase - 0.4) / 0.1;
+        else if (cyclePhase < 0.9) dayNightRatio = 1.0;
+        else dayNightRatio = 1.0 - (cyclePhase - 0.9) / 0.1;
+
+        carGroup.position.set(v.renderPos.x, 0, v.renderPos.z);
+        carGroup.rotation.y = v.renderHeading;
+        carBodyGroup.rotation.z = v.bodyRoll;
+        carBodyGroup.rotation.x = v.bodyPitch;
+
+        const wr = v.speed * dt * 2.8;
+        for (let i = 0; i < wheels.length; i++) {
+            wheels[i].rotation.x += wr;
+        }
+        for (let i = 0; i < frontWheelPivots.length; i++) {
+            frontWheelPivots[i].rotation.y = v.visualSteer;
+        }
+
+        const tailColor = v.isBrakingVisual ? 0xFF4444 : 0xAA1111;
+        for (let i = 0; i < tailLightMats.length; i++) {
+            tailLightMats[i].color.setHex(tailColor);
+        }
+
+        // Headlights fade in at night
+        const hlBase = dayNightRatio * 3.0;
+        const hl = hlBase > 0.1 ? (v.isDrifting ? hlBase + Math.sin(time * 20) * 0.25 : hlBase) : 0;
+        headlightL.intensity = hl;
+        headlightR.intensity = hl;
+        const gs = hlBase > 0.1 ? (2.5 + (v.isDrifting ? Math.sin(time * 15) * 0.4 : 0)) * dayNightRatio : 0.001;
+        headlightGlowL.scale.set(gs, gs, 1);
+        headlightGlowR.scale.set(gs, gs, 1);
+
+        // Update wildlife & night glow discs cleanly
+        for (const cellData of worldObjects.values()) {
+            const meshes = cellData.meshes;
+            if (!meshes) continue;
             for (let i = 0; i < meshes.length; i++) {
-                if (meshes[i].userData.isLamp) {
-                    meshes[i].userData.light.intensity = dayNightRatio * 2.0;
-                    meshes[i].userData.glow.material.opacity = 0.2 + (dayNightRatio * 0.8);
-                }
-                if (meshes[i].userData.isCamp) {
-                    // Make the campfire flicker at night
-                    if (dayNightRatio > 0.1) {
-                        meshes[i].userData.fireLight.intensity = (2.0 + Math.sin(time * 10) * 0.5) * dayNightRatio;
-                    } else {
-                        meshes[i].userData.fireLight.intensity = 0;
-                    }
-                }
-
-                if (meshes[i].userData.type === 'deer' && meshes[i].userData.neck) {
-                    // Idle grazing animation (slowly moving head up and down)
-                    // Use the deer's world position X to offset the sine wave so they don't all move in sync
-                    const offset = meshes[i].position.x * 0.5;
-                    meshes[i].userData.neck.rotation.x = -0.3 + Math.sin(time * 1.5 + offset) * 0.4;
-                }
-
-                if (meshes[i].userData.type === 'bird') {
-                    const offset = meshes[i].userData.timeOffset;
-                    const flapSpeed = meshes[i].userData.flightSpeed * 5;
-                    meshes[i].userData.lWing.rotation.z = Math.sin(time * flapSpeed + offset) * 0.8;
-                    meshes[i].userData.rWing.rotation.z = -Math.sin(time * flapSpeed + offset) * 0.8;
-                    // Bop up and down
-                    meshes[i].position.y += Math.sin(time * 3 + offset) * 0.05;
-                }
-
-                if (meshes[i].userData.type === 'butterfly') {
-                    const offset = meshes[i].userData.timeOffset;
-                    const flapSpeed = 15;
-                    meshes[i].userData.lWing.rotation.z = Math.sin(time * flapSpeed + offset) * 0.8 + 0.5;
-                    meshes[i].userData.rWing.rotation.z = -Math.sin(time * flapSpeed + offset) * 0.8 - 0.5;
-                    // Flutter around
-                    meshes[i].position.y += Math.sin(time * 5 + offset) * 0.02;
-                    meshes[i].position.x += Math.cos(time * 2 + offset) * 0.02;
-                    meshes[i].position.z += Math.sin(time * 2.5 + offset) * 0.02;
+                const m = meshes[i];
+                const ud = m.userData;
+                if (ud.isCamp) {
+                    const flicker = 1.0 + Math.sin(time * 12) * 0.12;
+                    ud.fireMesh.scale.set(1, flicker, 1);
+                    ud.firePool.material.opacity = dayNightRatio > 0.1 ? 0.22 * dayNightRatio * flicker : 0;
+                } else if (ud.type === 'deer' && ud.neck) {
+                    ud.neck.rotation.x = -0.3 + Math.sin(time * 1.5 + m.position.x * 0.5) * 0.38;
+                } else if (ud.type === 'bird') {
+                    const phase = time * ud.flightSpeed + ud.timeOffset;
+                    const flap = Math.sin(time * 9 + ud.timeOffset) * 0.75;
+                    ud.lWing.rotation.z = flap;
+                    ud.rWing.rotation.z = -flap;
+                    const bx = ud.baseX + Math.cos(phase) * ud.orbitRadius;
+                    const bz = ud.baseZ + Math.sin(phase) * ud.orbitRadius;
+                    m.position.set(bx, ud.baseY + Math.sin(time * 2.4 + ud.timeOffset) * 0.4, bz);
+                    m.rotation.y = -phase;
+                } else if (ud.type === 'butterfly') {
+                    const off = ud.timeOffset;
+                    const flap = Math.sin(time * 16 + off) * 0.8 + 0.4;
+                    ud.lWing.rotation.z = flap;
+                    ud.rWing.rotation.z = -flap;
+                    m.position.set(
+                        ud.baseX + Math.cos(time * 1.8 + off) * 0.9,
+                        ud.baseY + Math.sin(time * 4.2 + off) * 0.25,
+                        ud.baseZ + Math.sin(time * 2.1 + off) * 0.9
+                    );
                 }
             }
         }
-        for (const [idx, roadGroup] of roadMeshes) {
-            roadGroup.children.forEach(c => {
-                if (c.userData.isLamp) {
-                    c.userData.light.intensity = dayNightRatio * 2.0;
-                    c.userData.glow.material.opacity = 0.2 + (dayNightRatio * 0.8);
-                }
-            });
+
+        _lampGlowMat.opacity = 0.2 + dayNightRatio * 0.8;
+        _lampGroundMat.opacity = dayNightRatio * 0.24;
+
+        // Smooth exponential camera follow + subtle forward look-ahead
+        const lookAhead = Math.min(v.speed * 0.12, 3.8);
+        const fwdX = Math.sin(v.renderHeading);
+        const fwdZ = Math.cos(v.renderHeading);
+        _lookGoal.set(v.renderPos.x + fwdX * lookAhead, 0, v.renderPos.z + fwdZ * lookAhead);
+        _camGoal.copy(_lookGoal).add(CFG.CAM_OFFSET);
+        const camSmooth = 1.0 - Math.exp(-CFG.CAM_FOLLOW_SPEED * dt);
+        camera.position.lerp(_camGoal, camSmooth);
+        camera.lookAt(_lookGoal);
+
+        groundMesh.position.set(v.renderPos.x, -0.02, v.renderPos.z);
+        gridMesh.position.set(v.renderPos.x, -0.01, v.renderPos.z);
+
+        worldUpdateTimer += dt;
+        if (worldUpdateTimer > 0.25) {
+            worldUpdateTimer = 0;
+            updateRoad();
+            updateWorldObjects();
         }
 
-        camera.position.copy(v.pos.clone().add(CFG.CAM_OFFSET)); camera.lookAt(v.pos.clone());
-        groundMesh.position.x = v.pos.x; groundMesh.position.z = v.pos.z;
-        gridMesh.position.x = v.pos.x; gridMesh.position.z = v.pos.z;
-        worldUpdateTimer += dt;
-        if (worldUpdateTimer > 0.3) { worldUpdateTimer = 0; updateRoad(); updateWorldObjects(); }
-        updateAtmosphere(dt); updateParticles(dt); updateLeaves(dt); updateAudio();
+        updateAtmosphere(time);
+        updateParticles(dt);
+        updateLeaves(dt, time);
+        updateAudio();
 
-        // Spawn occasional leaves from nearby trees
-        if (Math.random() < 0.05) {
-            for (const [key, cellData] of worldObjects) {
-                const meshes = cellData.meshes || [];
+        if (Math.random() < 0.04) {
+            for (const cellData of worldObjects.values()) {
+                const meshes = cellData.meshes;
+                if (!meshes) continue;
                 for (let i = 0; i < meshes.length; i++) {
-                    if (meshes[i].userData.type === 'tree') {
-                        const dist = meshes[i].position.distanceTo(vehicle.pos);
-                        if (dist < 40 && Math.random() < 0.1) {
-                            const leafPos = meshes[i].position.clone().add(new THREE.Vector3((Math.random() - 0.5) * 4, 3 + Math.random() * 4, (Math.random() - 0.5) * 4));
-                            spawnLeaf(leafPos);
+                    const m = meshes[i];
+                    if (m.userData.type === 'tree' && Math.random() < 0.08) {
+                        const dx = m.position.x - v.pos.x;
+                        const dz = m.position.z - v.pos.z;
+                        if (dx * dx + dz * dz < 1400) {
+                            spawnLeaf(
+                                m.position.x + (Math.random() - 0.5) * 3.5,
+                                2.8 + Math.random() * 3.5,
+                                m.position.z + (Math.random() - 0.5) * 3.5
+                            );
                         }
                     }
                 }
             }
         }
 
-        // Update Shader Uniforms
-        _grassUniforms.uCarPosition.value.copy(vehicle.pos);
+        _grassUniforms.uCarPosition.value.copy(v.renderPos);
 
-
+        // Update lightweight HUD telemetry ~10x/sec
+        const nowMs = performance.now();
+        fpsFrames++;
+        if (nowMs - fpsLastAt >= 500) {
+            currentFps = Math.round((fpsFrames * 1000) / (nowMs - fpsLastAt));
+            fpsFrames = 0;
+            fpsLastAt = nowMs;
+        }
+        if (gameStarted && nowMs - lastHudUpdateAt >= 90) {
+            lastHudUpdateAt = nowMs;
+            const speedEl = document.getElementById('hud-speed-val');
+            const distEl = document.getElementById('hud-dist-val');
+            const fpsEl = document.getElementById('hud-fps-val');
+            const driftPill = document.getElementById('hud-drift-pill');
+            if (speedEl) speedEl.textContent = String(Math.round(v.speed * 5));
+            if (distEl) distEl.textContent = `${Math.round(v.distTravelled)} m`;
+            if (fpsEl) fpsEl.textContent = String(currentFps);
+            if (driftPill) driftPill.style.display = v.isDrifting ? 'block' : 'none';
+        }
     }
 
-    // ─── MAIN LOOP ─────────────────────────────────────────────────────────────
+    // ─── MAIN LOOP ────────────────────────────────────────────────────────────
     function animate() {
         requestAnimationFrame(animate);
         if (document.hidden) {
             clock.getDelta();
             return;
         }
-        const frameDt = Math.min(clock.getDelta(), 0.1);
+        const frameDt = Math.min(clock.getDelta(), 0.05);
         accumulator += frameDt;
-        while (accumulator >= CFG.FIXED_DT) { fixedUpdate(CFG.FIXED_DT); accumulator -= CFG.FIXED_DT; }
-        updateVisuals(frameDt); renderer.render(scene, camera);
+        while (accumulator >= CFG.FIXED_DT) {
+            fixedUpdate(CFG.FIXED_DT);
+            accumulator -= CFG.FIXED_DT;
+        }
+        const alpha = accumulator / CFG.FIXED_DT;
+        updateVisuals(frameDt, alpha);
+        renderer.render(scene, camera);
     }
 
-    // â”€â”€â”€ RESIZE â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     function onResize() {
-        const w = window.innerWidth, h = window.innerHeight, a = w / h, f = 20;
-        camera.left = -f * a; camera.right = f * a; camera.top = f; camera.bottom = -f;
-        camera.updateProjectionMatrix(); renderer.setSize(w, h);
+        const w = window.innerWidth;
+        const h = window.innerHeight;
+        const a = w / h;
+        const f = 20;
+        camera.left = -f * a;
+        camera.right = f * a;
+        camera.top = f;
+        camera.bottom = -f;
+        camera.updateProjectionMatrix();
+        renderer.setSize(w, h);
     }
 
-    // â”€â”€â”€ BOOT â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
     else init();
-
 })();

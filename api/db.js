@@ -48,6 +48,9 @@ async function ensureSchema() {
 
                     CREATE INDEX IF NOT EXISTS idx_leaderboard_best_distance
                         ON leaderboard (best_distance DESC);
+
+                    CREATE INDEX IF NOT EXISTS idx_leaderboard_updated_at
+                        ON leaderboard (updated_at DESC);
                 `);
                 schemaReady = true;
             } finally {

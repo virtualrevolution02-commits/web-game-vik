@@ -12,18 +12,36 @@ function parseBody(body) {
     return body;
 }
 
+async function fetchLeaderboardSnapshot() {
+    const [topRes, activeRes] = await Promise.all([
+        db.query(
+            `SELECT driver_name AS name,
+                    best_distance AS "bestDistance",
+                    top_speed AS "topSpeed",
+                    updated_at AS "updatedAt"
+             FROM leaderboard
+             ORDER BY best_distance DESC
+             LIMIT 20`
+        ),
+        db.query(
+            `SELECT COUNT(*)::int AS active
+             FROM leaderboard
+             WHERE updated_at > NOW() - INTERVAL '45 seconds'`
+        ),
+    ]);
+    return {
+        leaderboard: topRes.rows,
+        activeDrivers: (activeRes.rows[0] && activeRes.rows[0].active) || 0,
+    };
+}
+
 module.exports = async (req, res) => {
     if (req.method === 'GET') {
         try {
-            const result = await db.query(
-                `SELECT driver_name AS name, best_distance AS "bestDistance", top_speed AS "topSpeed", updated_at AS "updatedAt"
-                 FROM leaderboard
-                 ORDER BY best_distance DESC
-                 LIMIT 20`
-            );
-            // Edge-cached for 5s so 500+ players share a single DB read every 5 seconds
-            res.setHeader('Cache-Control', 'public, s-maxage=5, stale-while-revalidate=15');
-            return res.status(200).json({ leaderboard: result.rows });
+            const snapshot = await fetchLeaderboardSnapshot();
+            // Edge-cached briefly so 500+ players share DB reads while staying near real-time
+            res.setHeader('Cache-Control', 'public, s-maxage=3, stale-while-revalidate=5');
+            return res.status(200).json(snapshot);
         } catch (error) {
             console.error('Leaderboard GET error:', error);
             return res.status(500).json({ error: 'Failed to load leaderboard' });
@@ -36,7 +54,7 @@ module.exports = async (req, res) => {
         const distNum = Number(distance);
         const speedNum = Number(topSpeed || 0);
 
-        if (!Number.isFinite(distNum) || distNum < 10 || distNum > 10_000_000) {
+        if (!Number.isFinite(distNum) || distNum < 0 || distNum > 10_000_000) {
             return res.status(400).json({ error: 'Invalid distance' });
         }
 
@@ -65,7 +83,12 @@ module.exports = async (req, res) => {
                  RETURNING driver_name AS name, best_distance AS "bestDistance", top_speed AS "topSpeed"`,
                 [driverKey, cleanName, cleanDist, cleanSpeed]
             );
-            return res.status(200).json({ entry: result.rows[0] });
+            const snapshot = await fetchLeaderboardSnapshot();
+            return res.status(200).json({
+                entry: result.rows[0],
+                leaderboard: snapshot.leaderboard,
+                activeDrivers: snapshot.activeDrivers,
+            });
         } catch (error) {
             console.error('Leaderboard POST error:', error);
             return res.status(500).json({ error: 'Failed to save score' });

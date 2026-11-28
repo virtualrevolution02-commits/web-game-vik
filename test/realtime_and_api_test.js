@@ -57,6 +57,8 @@ async function testVercelAndHTMLContracts() {
     const gameJs = fs.readFileSync(path.join(__dirname, '..', 'web', 'game.js'), 'utf8');
     assert.ok(!gameJs.includes('5000);'), 'Artificial 5s loading timeout should be removed');
     assert.ok(gameJs.includes('startSocketIOHost') && gameJs.includes('startPeerJSHost'), 'Both Socket.IO and PeerJS fallback should exist');
+    assert.ok(gameJs.includes('frontWheelPivots') && gameJs.includes('lerpVectors(v.prevPos, v.pos, alpha)'), 'Physics interpolation and front wheel steering should be present');
+    assert.ok(!gameJs.includes('new THREE.PointLight(0xFFEE88'), 'Lampposts must not spawn dynamic PointLights');
 
     console.log('✓ Vercel config & frontend contract checks passed');
 }
@@ -104,6 +106,9 @@ async function testApiHandlers() {
                 fakeBoard.set(key, row);
                 return { rows: [row] };
             }
+            if (sql.includes('COUNT(*)::int AS active')) {
+                return { rows: [{ active: fakeBoard.size }] };
+            }
             if (sql.includes('FROM leaderboard')) {
                 const rows = Array.from(fakeBoard.values()).sort((a, b) => b.bestDistance - a.bestDistance);
                 return { rows };
@@ -141,17 +146,20 @@ async function testApiHandlers() {
         await signin({ method: 'POST', body: { email: 'vik@example.com', password: 'wrong' } }, rBad);
         assert.strictEqual(rBad.statusCode, 401);
 
-        // Leaderboard upsert & edge-cached GET
+        // Leaderboard upsert & edge-cached GET (including immediate snapshot + activeDrivers)
         const lPost = mockRes();
         await leaderboard({ method: 'POST', body: { userId: 1, name: 'Vik', distance: 1240, topSpeed: 180 } }, lPost);
         assert.strictEqual(lPost.statusCode, 200);
         assert.strictEqual(lPost.body.entry.bestDistance, 1240);
+        assert.strictEqual(lPost.body.leaderboard.length, 1);
+        assert.strictEqual(lPost.body.activeDrivers, 1);
 
         const lGet = mockRes();
         await leaderboard({ method: 'GET' }, lGet);
         assert.strictEqual(lGet.statusCode, 200);
         assert.strictEqual(lGet.body.leaderboard.length, 1);
-        assert.ok(lGet.headers['cache-control'].includes('s-maxage=5'));
+        assert.strictEqual(lGet.body.activeDrivers, 1);
+        assert.ok(lGet.headers['cache-control'].includes('s-maxage=3'));
     } finally {
         require.cache[dbPath].exports = origDb;
     }
