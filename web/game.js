@@ -55,6 +55,7 @@
     let frontWheelPivots = [];
     let tailLightMats = [];
     let groundMesh, gridMesh;
+    let sunMesh, starField;
     let particlePool;
     let grassInstances, flowerStemInstances, flowerHeadInstances = [];
     const MAX_GRASS = 6000;
@@ -381,6 +382,10 @@
     let gameStarted = false;
     let gameLoopStarted = false;
 
+    function isEmbeddedInFlutter() {
+        return Boolean(window.flutter_inappwebview || (window.parent && window.parent !== window));
+    }
+
     window.start3DGame = function () {
         if (gameLoopStarted) return;
         gameLoopStarted = true;
@@ -388,8 +393,12 @@
         initAudio();
         const bar = document.getElementById('loading-progress');
         if (bar) bar.style.width = '100%';
-        const hud = document.getElementById('game-hud-telemetry');
-        if (hud) hud.style.display = 'flex';
+        if (!isEmbeddedInFlutter()) {
+            const hud = document.getElementById('game-hud-telemetry');
+            const hint = document.getElementById('hud-controls-hint');
+            if (hud) hud.style.display = 'flex';
+            if (hint) hint.style.display = 'block';
+        }
         sendMessageToFlutter({ type: 'gameStarted' });
         syncScoreToDB(true);
     };
@@ -1990,7 +1999,35 @@
         });
     }
 
-    // ─── HAND TRACKING ────────────────────────────────────────────────────────
+    // ─── HAND TRACKING (LAZY-LOADED MEDIAPIPE ON DEMAND) ─────────────────────
+    let _mediaPipeLoadPromise = null;
+    function loadScriptOnce(src) {
+        return new Promise((resolve, reject) => {
+            const s = document.createElement('script');
+            s.src = src;
+            s.crossOrigin = 'anonymous';
+            s.onload = resolve;
+            s.onerror = () => reject(new Error(`Failed to load ${src}`));
+            document.head.appendChild(s);
+        });
+    }
+
+    function ensureMediaPipeLoaded() {
+        if (typeof Hands !== 'undefined' && typeof Camera !== 'undefined') {
+            return Promise.resolve();
+        }
+        if (!_mediaPipeLoadPromise) {
+            _mediaPipeLoadPromise = Promise.all([
+                loadScriptOnce('https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js'),
+                loadScriptOnce('https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js'),
+            ]).catch((err) => {
+                _mediaPipeLoadPromise = null;
+                throw err;
+            });
+        }
+        return _mediaPipeLoadPromise;
+    }
+
     function initHandTracking() {
         const videoElement = document.getElementsByClassName('input-video')[0];
         const canvasElement = document.getElementsByClassName('output-canvas')[0];
@@ -2005,28 +2042,29 @@
         handTracking.canvas = canvasElement;
         handTracking.ctx = canvasElement.getContext('2d');
 
-        if (typeof Hands === 'undefined') return;
-        const hands = new Hands({
-            locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`,
-        });
-
-        hands.setOptions({
-            maxNumHands: 2,
-            modelComplexity: 0, // Faster inference for smooth framerate alongside 3D rendering
-            minDetectionConfidence: 0.5,
-            minTrackingConfidence: 0.5,
-        });
-
-        hands.onResults(onHandResults);
-
         btn.addEventListener('click', async () => {
             if (!handTracking.enabled) {
                 try {
+                    statusText.textContent = 'Loading Hand AI...';
+                    await ensureMediaPipeLoaded();
+                    if (!handTracking.hands) {
+                        const hands = new Hands({
+                            locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`,
+                        });
+                        hands.setOptions({
+                            maxNumHands: 2,
+                            modelComplexity: 0,
+                            minDetectionConfidence: 0.5,
+                            minTrackingConfidence: 0.5,
+                        });
+                        hands.onResults(onHandResults);
+                        handTracking.hands = hands;
+                    }
                     statusText.textContent = 'Starting Camera...';
                     if (!handTracking.camera) {
                         handTracking.camera = new Camera(videoElement, {
                             onFrame: async () => {
-                                await hands.send({ image: videoElement });
+                                await handTracking.hands.send({ image: videoElement });
                             },
                             width: 320,
                             height: 240,
@@ -2057,7 +2095,6 @@
             }
         });
 
-        handTracking.hands = hands;
         handTracking.speedText = document.getElementById('speed-text');
     }
 
@@ -2449,7 +2486,7 @@
             fpsFrames = 0;
             fpsLastAt = nowMs;
         }
-        if (gameStarted && nowMs - lastHudUpdateAt >= 90) {
+        if (gameStarted && !isEmbeddedInFlutter() && nowMs - lastHudUpdateAt >= 90) {
             lastHudUpdateAt = nowMs;
             const speedEl = document.getElementById('hud-speed-val');
             const distEl = document.getElementById('hud-dist-val');

@@ -319,20 +319,53 @@ document.addEventListener('DOMContentLoaded', () => {
 
     let camera = null;
     let hands = null;
+    let mediaPipePromise = null;
 
-    function toggleMotionMode(enable) {
+    function loadScriptOnce(src) {
+        return new Promise((resolve, reject) => {
+            const s = document.createElement('script');
+            s.src = src;
+            s.crossOrigin = 'anonymous';
+            s.onload = resolve;
+            s.onerror = () => reject(new Error(`Failed to load ${src}`));
+            document.head.appendChild(s);
+        });
+    }
+
+    function ensureMediaPipeLoaded() {
+        if (typeof window.Hands !== 'undefined' && typeof window.Camera !== 'undefined') {
+            return Promise.resolve();
+        }
+        if (!mediaPipePromise) {
+            mediaPipePromise = Promise.all([
+                loadScriptOnce('https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js'),
+                loadScriptOnce('https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js'),
+            ]).catch((err) => {
+                mediaPipePromise = null;
+                throw err;
+            });
+        }
+        return mediaPipePromise;
+    }
+
+    async function toggleMotionMode(enable) {
         state.motionEnabled = enable;
 
         if (state.motionEnabled) {
             tabMotion.classList.add('active');
             tabSlider.classList.remove('active');
             cameraPreview.style.display = 'block';
-            initMediaPipe();
-
             steerSlider.style.opacity = '0.4';
             steerSlider.style.pointerEvents = 'none';
-
             if (navigator.vibrate) navigator.vibrate(20);
+
+            try {
+                await ensureMediaPipeLoaded();
+                if (state.motionEnabled) initMediaPipe();
+            } catch (err) {
+                console.error('MediaPipe load failed:', err);
+                toggleMotionMode(false);
+            }
         } else {
             tabSlider.classList.add('active');
             tabMotion.classList.remove('active');

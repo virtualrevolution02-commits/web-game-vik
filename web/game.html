@@ -27,13 +27,10 @@
 
 <body>
   <canvas id="game-canvas"></canvas>
-  <script src="https://unpkg.com/three@0.152.0/build/three.min.js"></script>
-  <!-- MediaPipe dependencies -->
-  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
-  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
-  <script src="https://cdn.socket.io/4.8.1/socket.io.min.js" crossorigin="anonymous"></script>
-  <script src="https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js"></script>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+  <script defer src="https://unpkg.com/three@0.152.0/build/three.min.js"></script>
+  <script defer src="https://cdn.socket.io/4.8.1/socket.io.min.js" crossorigin="anonymous"></script>
+  <script defer src="https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js"></script>
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 
   <style>
     #desktop-ui {
@@ -332,6 +329,7 @@
     }
 
     #hud-controls-hint {
+      display: none;
       position: fixed;
       bottom: 18px;
       left: 20px;
@@ -639,8 +637,13 @@
       if (!ui || ui.dataset.started === '1') return;
       ui.dataset.started = '1';
       ui.style.opacity = '0';
-      const hud = document.getElementById('game-hud-telemetry');
-      if (hud) hud.style.display = 'flex';
+      const embedded = Boolean(window.flutter_inappwebview || (window.parent && window.parent !== window));
+      if (!embedded) {
+        const hud = document.getElementById('game-hud-telemetry');
+        const hint = document.getElementById('hud-controls-hint');
+        if (hud) hud.style.display = 'flex';
+        if (hint) hint.style.display = 'block';
+      }
       setTimeout(() => {
         ui.style.display = 'none';
         if (window.start3DGame) window.start3DGame();
@@ -795,7 +798,7 @@
     });
   </script>
 
-  <script src="game.js"></script>
+  <script defer src="game.js"></script>
 </body>
 
 </html>
