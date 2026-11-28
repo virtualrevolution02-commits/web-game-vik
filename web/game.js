@@ -31,14 +31,14 @@
         GRIP_DRIFT: 0.30,
         DRIFT_THRESHOLD: 0.40,
 
-        PARTICLE_COUNT: 360,
-        LEAF_COUNT: 120,
+        PARTICLE_COUNT: 550,
+        LEAF_COUNT: 160,
 
         FIXED_DT: 1 / 60,
 
-        // World gen (balanced cell size & radius for fast frame pacing)
-        SPAWN_RADIUS: 44,
-        DESPAWN_RADIUS: 56,
+        // World gen (lush detail with fast streaming)
+        SPAWN_RADIUS: 48,
+        DESPAWN_RADIUS: 60,
         CELL_SIZE: 14,
 
         // Road
@@ -58,8 +58,8 @@
     let sunMesh, starField;
     let particlePool;
     let grassInstances, flowerStemInstances, flowerHeadInstances = [];
-    const MAX_GRASS = 6000;
-    const MAX_FLOWERS = 1500;
+    const MAX_GRASS = 18000;
+    const MAX_FLOWERS = 4000;
     let audioCtx, engineOsc, engineGain, driftNoiseNode, driftGain;
 
     // Day/Night Cycle
@@ -209,8 +209,8 @@
         },
     };
 
-    let activeWorldMode = localStorage.getItem('vistara_world_theme') || 'neon';
-    let currentEffectiveTheme = activeWorldMode === 'auto' ? 'neon' : activeWorldMode;
+    let activeWorldMode = localStorage.getItem('vistara_world_theme') || 'forest';
+    let currentEffectiveTheme = activeWorldMode === 'auto' ? 'forest' : activeWorldMode;
     let arcadeScore = 0;
     let bonusScore = 0;
     let nitroTimer = 0;
@@ -220,8 +220,8 @@
     let toastHideTimer = null;
 
     function getEffectiveTheme() {
-        if (activeWorldMode !== 'auto') return activeWorldMode in THEMES ? activeWorldMode : 'neon';
-        const order = ['neon', 'canyon', 'forest'];
+        if (activeWorldMode !== 'auto') return activeWorldMode in THEMES ? activeWorldMode : 'forest';
+        const order = ['forest', 'canyon', 'neon'];
         const idx = Math.floor(vehicle.distTravelled / 350) % order.length;
         return order[idx];
     }
@@ -363,15 +363,15 @@
         );
     };
 
-    // Cached unit geometries (eliminates memory leaks & geometry creation stalls)
+    // Cached unit geometries (lush detail without runtime allocations)
     const _geo = {
-        trunk: new THREE.CylinderGeometry(0.14, 0.22, 1.0, 7),
-        pineCone: new THREE.ConeGeometry(1.0, 1.0, 8),
-        oakBlob: new THREE.IcosahedronGeometry(1.0, 0),
-        poplarSeg: new THREE.CylinderGeometry(0.8, 1.0, 1.0, 7),
-        rock: new THREE.DodecahedronGeometry(1.0, 0),
-        bush: new THREE.IcosahedronGeometry(1.0, 0),
-        pole: new THREE.CylinderGeometry(0.06, 0.10, 4.5, 6),
+        trunk: new THREE.CylinderGeometry(0.14, 0.22, 1.0, 10),
+        pineCone: new THREE.ConeGeometry(1.0, 1.0, 12),
+        oakBlob: new THREE.IcosahedronGeometry(1.0, 1),
+        poplarSeg: new THREE.CylinderGeometry(0.8, 1.0, 1.0, 10),
+        rock: new THREE.DodecahedronGeometry(1.0, 1),
+        bush: new THREE.IcosahedronGeometry(1.0, 1),
+        pole: new THREE.CylinderGeometry(0.06, 0.10, 4.5, 8),
         lampArm: new THREE.BoxGeometry(0.05, 0.05, 1.0),
         lampBulb: new THREE.BoxGeometry(0.3, 0.12, 0.3),
         lampPool: new THREE.CircleGeometry(4.2, 16),
@@ -549,7 +549,7 @@
         clock = new THREE.Clock();
 
         const aspect = window.innerWidth / window.innerHeight;
-        const frustum = 20;
+        const frustum = 15.5;
         camera = new THREE.OrthographicCamera(
             -frustum * aspect,
             frustum * aspect,
@@ -1267,7 +1267,8 @@
 
     // ─── ROAD SYSTEM ──────────────────────────────────────────────────────────
     function initRoad() {
-        roadPoints.push({ x: 0, z: 0 });
+        roadPoints.push({ x: 0, z: -90 }, { x: 0, z: -60 }, { x: 0, z: -30 }, { x: 0, z: 0 });
+        lastClosestRoadIdx = 3;
         for (let i = 0; i < CFG.ROAD_AHEAD + 4; i++) extendRoadPoint();
         rebuildRoadMeshes();
     }
@@ -1341,6 +1342,28 @@
         const rumbleBMat = rebuildRoadMeshes._rumbleBMat;
 
         const startIdx = Math.max(0, lastClosestRoadIdx - 20);
+        const hw = CFG.ROAD_WIDTH / 2;
+
+        function getJointNormal(idx) {
+            const pPrev = roadPoints[Math.max(0, idx - 1)];
+            const pCurr = roadPoints[idx];
+            const pNext = roadPoints[Math.min(roadPoints.length - 1, idx + 1)];
+            const dx = pNext.x - pPrev.x;
+            const dz = pNext.z - pPrev.z;
+            const len = Math.hypot(dx, dz) || 1;
+            const nx = -dz / len;
+            const nz = dx / len;
+            // Miter scale clamped safely so sharp bends stay uniform width
+            const segA = roadPoints[Math.min(roadPoints.length - 1, idx + 1)];
+            const sdx = (idx < roadPoints.length - 1 ? segA.x - pCurr.x : pCurr.x - pPrev.x);
+            const sdz = (idx < roadPoints.length - 1 ? segA.z - pCurr.z : pCurr.z - pPrev.z);
+            const slen = Math.hypot(sdx, sdz) || 1;
+            const snx = -sdz / slen;
+            const snz = sdx / slen;
+            const dot = Math.max(0.65, nx * snx + nz * snz);
+            return { nx: nx / dot, nz: nz / dot };
+        }
+
         for (let i = startIdx; i < roadPoints.length - 1; i++) {
             if (roadMeshes.has(i)) continue;
             const a = roadPoints[i];
@@ -1349,18 +1372,21 @@
             const dz = b.z - a.z;
             const len = Math.sqrt(dx * dx + dz * dz);
             if (len < 0.1) continue;
+            const nA = getJointNormal(i);
+            const nB = getJointNormal(i + 1);
+            const nxA = nA.nx, nzA = nA.nz;
+            const nxB = nB.nx, nzB = nB.nz;
             const nx = -dz / len;
             const nz = dx / len;
-            const hw = CFG.ROAD_WIDTH / 2;
 
             const g = new THREE.Group();
 
             const rGeo = new THREE.BufferGeometry();
             rGeo.setAttribute('position', new THREE.Float32BufferAttribute([
-                a.x - nx * hw, 0.005, a.z - nz * hw,
-                a.x + nx * hw, 0.005, a.z + nz * hw,
-                b.x + nx * hw, 0.005, b.z + nz * hw,
-                b.x - nx * hw, 0.005, b.z - nz * hw,
+                a.x - nxA * hw, 0.005, a.z - nzA * hw,
+                a.x + nxA * hw, 0.005, a.z + nzA * hw,
+                b.x + nxB * hw, 0.005, b.z + nzB * hw,
+                b.x - nxB * hw, 0.005, b.z - nzB * hw,
             ], 3));
             rGeo.setIndex([0, 1, 2, 0, 2, 3]);
             rGeo.computeVertexNormals();
@@ -1368,48 +1394,48 @@
             roadMesh.receiveShadow = true;
             g.add(roadMesh);
 
-            const lw = 0.1;
+            const lw = 0.11;
             if (i % 2 === 0) {
                 const lGeo = new THREE.BufferGeometry();
                 lGeo.setAttribute('position', new THREE.Float32BufferAttribute([
-                    a.x - nx * lw, 0.01, a.z - nz * lw,
-                    a.x + nx * lw, 0.01, a.z + nz * lw,
-                    b.x + nx * lw, 0.01, b.z + nz * lw,
-                    b.x - nx * lw, 0.01, b.z - nz * lw,
+                    a.x - nxA * lw, 0.012, a.z - nzA * lw,
+                    a.x + nxA * lw, 0.012, a.z + nzA * lw,
+                    b.x + nxB * lw, 0.012, b.z + nzB * lw,
+                    b.x - nxB * lw, 0.012, b.z - nzB * lw,
                 ], 3));
                 lGeo.setIndex([0, 1, 2, 0, 2, 3]);
                 g.add(new THREE.Mesh(lGeo, lineMat));
             }
 
-            const elw = 0.15;
-            const edDist = hw - 0.4;
+            const elw = 0.14;
+            const edDist = hw - 0.42;
             const eGeo = new THREE.BufferGeometry();
             eGeo.setAttribute('position', new THREE.Float32BufferAttribute([
-                a.x - nx * edDist - nx * elw, 0.01, a.z - nz * edDist - nz * elw,
-                a.x - nx * edDist + nx * elw, 0.01, a.z - nz * edDist + nz * elw,
-                b.x - nx * edDist + nx * elw, 0.01, b.z - nz * edDist + nz * elw,
-                b.x - nx * edDist - nx * elw, 0.01, b.z - nz * edDist - nz * elw,
-                a.x + nx * edDist - nx * elw, 0.01, a.z + nz * edDist - nz * elw,
-                a.x + nx * edDist + nx * elw, 0.01, a.z + nz * edDist + nz * elw,
-                b.x + nx * edDist + nx * elw, 0.01, b.z + nz * edDist + nz * elw,
-                b.x + nx * edDist - nx * elw, 0.01, b.z + nz * edDist - nz * elw,
+                a.x - nxA * (edDist + elw), 0.012, a.z - nzA * (edDist + elw),
+                a.x - nxA * (edDist - elw), 0.012, a.z - nzA * (edDist - elw),
+                b.x - nxB * (edDist - elw), 0.012, b.z - nzB * (edDist - elw),
+                b.x - nxB * (edDist + elw), 0.012, b.z - nzB * (edDist + elw),
+                a.x + nxA * (edDist - elw), 0.012, a.z + nzA * (edDist - elw),
+                a.x + nxA * (edDist + elw), 0.012, a.z + nzA * (edDist + elw),
+                b.x + nxB * (edDist + elw), 0.012, b.z + nzB * (edDist + elw),
+                b.x + nxB * (edDist - elw), 0.012, b.z + nzB * (edDist - elw),
             ], 3));
             eGeo.setIndex([0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]);
             g.add(new THREE.Mesh(eGeo, lineMat));
 
-            const rumbDist = hw - 0.15;
-            const rumbW = 0.3;
+            const rumbDist = hw - 0.14;
+            const rumbW = 0.28;
             const rumbMat = i % 2 === 0 ? rumbleRedMat : rumbleBMat;
             const rumbGeo = new THREE.BufferGeometry();
             rumbGeo.setAttribute('position', new THREE.Float32BufferAttribute([
-                a.x - nx * rumbDist - nx * rumbW, 0.012, a.z - nz * rumbDist - nz * rumbW,
-                a.x - nx * rumbDist + nx * rumbW, 0.012, a.z - nz * rumbDist + nz * rumbW,
-                b.x - nx * rumbDist + nx * rumbW, 0.012, b.z - nz * rumbDist + nz * rumbW,
-                b.x - nx * rumbDist - nx * rumbW, 0.012, b.z - nz * rumbDist - nz * rumbW,
-                a.x + nx * rumbDist - nx * rumbW, 0.012, a.z + nz * rumbDist - nz * rumbW,
-                a.x + nx * rumbDist + nx * rumbW, 0.012, a.z + nz * rumbDist + nz * rumbW,
-                b.x + nx * rumbDist + nx * rumbW, 0.012, b.z + nz * rumbDist + nz * rumbW,
-                b.x + nx * rumbDist - nx * rumbW, 0.012, b.z + nz * rumbDist - nz * rumbW,
+                a.x - nxA * (rumbDist + rumbW), 0.014, a.z - nzA * (rumbDist + rumbW),
+                a.x - nxA * (rumbDist - rumbW), 0.014, a.z - nzA * (rumbDist - rumbW),
+                b.x - nxB * (rumbDist - rumbW), 0.014, b.z - nzB * (rumbDist - rumbW),
+                b.x - nxB * (rumbDist + rumbW), 0.014, b.z - nzB * (rumbDist + rumbW),
+                a.x + nxA * (rumbDist - rumbW), 0.014, a.z + nzA * (rumbDist - rumbW),
+                a.x + nxA * (rumbDist + rumbW), 0.014, a.z + nzA * (rumbDist + rumbW),
+                b.x + nxB * (rumbDist + rumbW), 0.014, b.z + nzB * (rumbDist + rumbW),
+                b.x + nxB * (rumbDist - rumbW), 0.014, b.z + nzB * (rumbDist - rumbW),
             ], 3));
             rumbGeo.setIndex([0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]);
             g.add(new THREE.Mesh(rumbGeo, rumbMat));
@@ -1427,7 +1453,7 @@
             const midX = (a.x + b.x) * 0.5;
             const midZ = (a.z + b.z) * 0.5;
 
-            if (i >= 2 && i % 10 === 0) {
+            if (i >= 4 && i % 10 === 0) {
                 const gate = createCheckpointGate();
                 gate.position.set(midX, 0, midZ);
                 gate.rotation.y = segYaw;
@@ -1440,7 +1466,7 @@
                     strip: gate.userData.strip,
                     triggered: false,
                 });
-            } else if (i >= 2 && i % 6 === 0) {
+            } else if (i >= 4 && i % 6 === 0) {
                 const laneOffset = ((i / 6) % 2 === 0 ? -1 : 1) * 1.4;
                 const bx = midX + nx * laneOffset;
                 const bz = midZ + nz * laneOffset;
@@ -1455,7 +1481,7 @@
                     mesh: pad,
                     triggeredAt: 0,
                 });
-            } else if (i >= 2 && i % 3 === 0) {
+            } else if (i >= 4 && i % 3 === 0) {
                 const laneOffset = ((i % 2 === 0) ? 1 : -1) * 1.7;
                 const ox = midX + nx * laneOffset;
                 const oz = midZ + nz * laneOffset;
@@ -1545,18 +1571,24 @@
                 const rng = cellRng(cx, cz);
                 const cellData = { meshes: [], foliage: { grass: [], flowerStems: [], flowerHeads: [[], [], []] } };
                 const isRoadside = distToRoad > 9 && distToRoad < 24;
+                const safeRoadMargin = CFG.ROAD_WIDTH * 0.65 + 2.6;
 
                 if (theme === 'neon') {
-                    const count = 3 + Math.floor(rng() * 4);
+                    const count = 3 + Math.floor(rng() * 3);
                     for (let o = 0; o < count; o++) {
                         const roll = rng();
-                        const wx = cellWorldX + (rng() - 0.5) * CFG.CELL_SIZE * 0.88;
-                        const wz = cellWorldZ + (rng() - 0.5) * CFG.CELL_SIZE * 0.88;
-                        if (roll < 0.65) {
+                        const wx = cellWorldX + (rng() - 0.5) * CFG.CELL_SIZE * 0.85;
+                        const wz = cellWorldZ + (rng() - 0.5) * CFG.CELL_SIZE * 0.85;
+                        const objRoadDist = getDistanceToRoad(wx, wz);
+                        if (objRoadDist < safeRoadMargin) continue;
+
+                        if (objRoadDist > 19 && roll < 0.72) {
+                            // Tall skyline towers stay cleanly outside the driving corridor so camera never clips
                             const tower = getPooled('cyberTower', createCyberTower, rng);
                             tower.position.set(wx, 0, wz);
                             cellData.meshes.push(tower);
                         } else {
+                            // Low glowing cyber pylons line the roadside cleanly
                             const pylon = getPooled('cyberPylon', createCyberPylon, rng);
                             pylon.position.set(wx, 0, wz);
                             cellData.meshes.push(pylon);
@@ -1566,14 +1598,17 @@
                     const count = 4 + Math.floor(rng() * 5);
                     for (let o = 0; o < count; o++) {
                         const roll = rng();
-                        const wx = cellWorldX + (rng() - 0.5) * CFG.CELL_SIZE * 0.9;
-                        const wz = cellWorldZ + (rng() - 0.5) * CFG.CELL_SIZE * 0.9;
-                        if (roll < 0.35) {
+                        const wx = cellWorldX + (rng() - 0.5) * CFG.CELL_SIZE * 0.88;
+                        const wz = cellWorldZ + (rng() - 0.5) * CFG.CELL_SIZE * 0.88;
+                        const objRoadDist = getDistanceToRoad(wx, wz);
+                        if (objRoadDist < safeRoadMargin) continue;
+
+                        if (objRoadDist > 13 && roll < 0.40) {
                             const mesa = getPooled('canyonMesa', createCanyonMesa, rng);
                             mesa.position.set(wx, 0, wz);
                             mesa.rotation.y = rng() * Math.PI * 2;
                             cellData.meshes.push(mesa);
-                        } else if (roll < 0.72) {
+                        } else if (roll < 0.76) {
                             const cactus = getPooled('cactus', createCactus, rng);
                             cactus.position.set(wx, 0, wz);
                             cactus.rotation.y = rng() * Math.PI * 2;
@@ -1585,28 +1620,30 @@
                         }
                     }
                 } else {
-                    // Forest Valley
-                    const objectCount = 8 + Math.floor(rng() * 7);
+                    // Forest Valley (lush trees, grazing deer, birds, butterflies, campers, dense grass & flowers)
+                    const objectCount = 10 + Math.floor(rng() * 8);
                     for (let o = 0; o < objectCount; o++) {
                         const roll = rng();
-                        const wx = cellWorldX + (rng() - 0.5) * CFG.CELL_SIZE * 0.92;
-                        const wz = cellWorldZ + (rng() - 0.5) * CFG.CELL_SIZE * 0.92;
+                        const wx = cellWorldX + (rng() - 0.5) * CFG.CELL_SIZE * 0.90;
+                        const wz = cellWorldZ + (rng() - 0.5) * CFG.CELL_SIZE * 0.90;
+                        const objRoadDist = getDistanceToRoad(wx, wz);
+                        if (objRoadDist < safeRoadMargin) continue;
 
-                        if (roll < 0.10) {
+                        if (roll < 0.11) {
                             const tree = getPooled('tree', createTree, rng);
                             tree.position.set(wx, 0, wz);
                             cellData.meshes.push(tree);
-                        } else if (roll < 0.17) {
+                        } else if (roll < 0.19) {
                             const bush = getPooled('bush', createBush, rng);
                             bush.position.set(wx, 0, wz);
                             bush.rotation.y = rng() * Math.PI * 2;
                             cellData.meshes.push(bush);
-                        } else if (roll < 0.185) {
+                        } else if (roll < 0.205) {
                             const deer = getPooled('deer', createDeer, rng);
                             deer.position.set(wx, 0, wz);
                             deer.rotation.y = rng() * Math.PI * 2;
                             cellData.meshes.push(deer);
-                        } else if (roll < 0.198) {
+                        } else if (roll < 0.220) {
                             const bird = getPooled('bird', createBird, rng);
                             const by = 4.5 + rng() * 5.0;
                             bird.position.set(wx, by, wz);
@@ -1614,7 +1651,7 @@
                             bird.userData.baseY = by;
                             bird.userData.baseZ = wz;
                             cellData.meshes.push(bird);
-                        } else if (roll < 0.215) {
+                        } else if (roll < 0.240) {
                             const butterfly = getPooled('butterfly', createButterfly, rng);
                             const by = 0.6 + rng() * 1.4;
                             butterfly.position.set(wx, by, wz);
@@ -1623,19 +1660,19 @@
                             butterfly.userData.baseZ = wz;
                             cellData.meshes.push(butterfly);
                         } else if (isRoadside) {
-                            if (rng() < 0.005 && !window.hasSpawnedFamilyCamp && vehicle.distTravelled > 180) {
+                            if (rng() < 0.008 && !window.hasSpawnedFamilyCamp && vehicle.distTravelled > 120) {
                                 window.hasSpawnedFamilyCamp = true;
                                 const camp = createFamilyCamp();
                                 camp.position.set(wx, 0, wz);
                                 camp.lookAt(cellWorldX, 0, cellWorldZ);
                                 scene.add(camp);
                                 cellData.meshes.push(camp);
-                            } else if (rng() < 0.9) {
-                                const count = 6 + Math.floor(rng() * 5);
+                            } else if (rng() < 0.85) {
+                                const count = 14 + Math.floor(rng() * 10);
                                 for (let i = 0; i < count; i++) {
-                                    const h = 0.4 + rng() * 0.7;
-                                    const px = wx + (rng() - 0.5) * 0.9;
-                                    const pz = wz + (rng() - 0.5) * 0.9;
+                                    const h = 0.45 + rng() * 0.75;
+                                    const px = wx + (rng() - 0.5) * 1.1;
+                                    const pz = wz + (rng() - 0.5) * 1.1;
                                     _m4.makeRotationY(rng() * Math.PI);
                                     _m4Scale.makeScale(1, h, 1);
                                     _m4.premultiply(_m4Scale);
@@ -1644,11 +1681,11 @@
                                     foliageChanged = true;
                                 }
                             } else {
-                                const count = 4 + Math.floor(rng() * 4);
+                                const count = 6 + Math.floor(rng() * 6);
                                 for (let i = 0; i < count; i++) {
-                                    const h = 0.3 + rng() * 0.4;
-                                    const px = wx + (rng() - 0.5) * 1.4;
-                                    const pz = wz + (rng() - 0.5) * 1.4;
+                                    const h = 0.32 + rng() * 0.45;
+                                    const px = wx + (rng() - 0.5) * 1.6;
+                                    const pz = wz + (rng() - 0.5) * 1.6;
                                     _m4.makeScale(1, h, 1).setPosition(px, 0, pz);
                                     cellData.foliage.flowerStems.push(_m4.clone());
                                     const pIdx = Math.floor(rng() * 3);
@@ -1879,6 +1916,44 @@
         log2.castShadow = true;
         group.add(log2);
 
+        // Family Members sitting by the campfire
+        const skinMat = new THREE.MeshPhongMaterial({ color: 0xFFDAB9, flatShading: true });
+        const shirtMats = [
+            new THREE.MeshPhongMaterial({ color: 0x2980B9, flatShading: true }),
+            new THREE.MeshPhongMaterial({ color: 0xC0392B, flatShading: true }),
+            new THREE.MeshPhongMaterial({ color: 0x27AE60, flatShading: true }),
+        ];
+        const pantsMat = new THREE.MeshPhongMaterial({ color: 0x2C3E50, flatShading: true });
+        function makePerson(shirtMat, s) {
+            const pGroup = new THREE.Group();
+            const body = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.5, 0.2), shirtMat);
+            body.position.set(0, 0.45, 0);
+            pGroup.add(body);
+            const head = new THREE.Mesh(new THREE.BoxGeometry(0.25, 0.25, 0.25), skinMat);
+            head.position.set(0, 0.825, 0);
+            pGroup.add(head);
+            const legs = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.2, 0.4), pantsMat);
+            legs.position.set(0, 0.1, 0.1);
+            pGroup.add(legs);
+            pGroup.scale.set(s, s, s);
+            pGroup.traverse((c) => { if (c.isMesh) { c.castShadow = true; } });
+            return pGroup;
+        }
+        const dad = makePerson(shirtMats[0], 1.0);
+        dad.position.set(-0.35, 0.2, 1.2);
+        dad.rotation.y = Math.PI;
+        group.add(dad);
+
+        const mom = makePerson(shirtMats[1], 0.95);
+        mom.position.set(0.40, 0.2, 1.2);
+        mom.rotation.y = Math.PI;
+        group.add(mom);
+
+        const child = makePerson(shirtMats[2], 0.65);
+        child.position.set(0, 0.2, -1.2);
+        group.add(child);
+        group.userData.campers = [dad, mom, child];
+
         return group;
     }
 
@@ -2049,9 +2124,9 @@
     // ─── THEME WORLD OBJECTS & ARCADE PICKUPS ──────────────────────────────────
     function createCyberTower(rng) {
         const group = new THREE.Group();
-        const w = 2.4 + rng() * 2.2;
-        const d = 2.4 + rng() * 2.2;
-        const h = 6.5 + rng() * 11.0;
+        const w = 2.4 + rng() * 2.0;
+        const d = 2.4 + rng() * 2.0;
+        const h = 5.5 + rng() * 5.0; // Kept cleanly framed below isometric camera line-of-sight
 
         const mat = _cyberTowerMats[Math.floor(rng() * _cyberTowerMats.length)];
         const neonMat = _cyberNeonMats[Math.floor(rng() * _cyberNeonMats.length)];
@@ -2063,7 +2138,6 @@
         tower.receiveShadow = true;
         group.add(tower);
 
-        // Glowing horizontal neon rings / windows
         const bands = 2 + Math.floor(rng() * 3);
         for (let i = 0; i < bands; i++) {
             const band = new THREE.Mesh(_geo.unitBox, neonMat);
@@ -2072,11 +2146,10 @@
             group.add(band);
         }
 
-        // Rooftop spire beacon
         if (rng() > 0.4) {
             const spire = new THREE.Mesh(_geo.unitBox, neonMat);
-            spire.scale.set(0.16, 1.8, 0.16);
-            spire.position.y = h + 0.9;
+            spire.scale.set(0.16, 1.4, 0.16);
+            spire.position.y = h + 0.7;
             group.add(spire);
         }
         return group;
@@ -2086,14 +2159,16 @@
         const group = new THREE.Group();
         const neonMat = _cyberNeonMats[Math.floor(rng() * _cyberNeonMats.length)];
         const base = new THREE.Mesh(_geo.unitBox, _cyberTowerMats[0]);
-        base.scale.set(1.1, 0.6, 1.1);
-        base.position.y = 0.3;
+        base.scale.set(1.0, 0.55, 1.0);
+        base.position.y = 0.275;
         group.add(base);
 
         const crystal = new THREE.Mesh(_geo.orb, neonMat);
-        crystal.scale.set(1.1, 1.8, 1.1);
-        crystal.position.y = 2.1;
+        crystal.scale.set(0.95, 1.5, 0.95);
+        crystal.position.y = 1.9;
         group.add(crystal);
+        group.userData.crystal = crystal;
+        group.userData.timeOffset = rng() * 20;
         return group;
     }
 
@@ -2283,20 +2358,20 @@
         const rightX = Math.cos(v.heading);
         const rightZ = -Math.sin(v.heading);
 
-        const rearLX = v.pos.x - fwdX * 1.45 - rightX * 0.98;
-        const rearLZ = v.pos.z - fwdZ * 1.45 - rightZ * 0.98;
-        const rearRX = v.pos.x - fwdX * 1.45 + rightX * 0.98;
-        const rearRZ = v.pos.z - fwdZ * 1.45 + rightZ * 0.98;
+        const rearLX = v.pos.x - fwdX * 1.5 - rightX * 0.98;
+        const rearLZ = v.pos.z - fwdZ * 1.5 - rightZ * 0.98;
+        const rearRX = v.pos.x - fwdX * 1.5 + rightX * 0.98;
+        const rearRZ = v.pos.z - fwdZ * 1.5 + rightZ * 0.98;
 
-        const count = isDrifting ? 2 : (isBurnout ? 1 : 0);
+        const count = isDrifting ? 3 : (isBurnout ? 2 : (v.speed > 1.2 ? 1 : 0));
         for (let i = 0; i < count; i++) {
-            const useLeft = i % 2 === 0;
+            const useLeft = (i + Math.floor(v.distTravelled * 2)) % 2 === 0;
             const sx = (useLeft ? rearLX : rearRX) + (Math.random() - 0.5) * 0.35;
             const sz = (useLeft ? rearLZ : rearRZ) + (Math.random() - 0.5) * 0.35;
-            const vx = -v.vel.x * 0.1 + (Math.random() - 0.5) * 1.2;
-            const vy = 0.4 + Math.random() * 0.5;
-            const vz = -v.vel.z * 0.1 + (Math.random() - 0.5) * 1.2;
-            spawnParticle(sx, 0.15, sz, vx, vy, vz);
+            const vx = -v.vel.x * 0.12 + (Math.random() - 0.5) * 1.3;
+            const vy = 0.45 + Math.random() * 0.55;
+            const vz = -v.vel.z * 0.12 + (Math.random() - 0.5) * 1.3;
+            spawnParticle(sx, 0.16, sz, vx, vy, vz);
         }
     }
 
@@ -3080,9 +3155,9 @@
         v.bodyPitch += (((isBraking ? 0.045 : 0) + (isAccelerating ? -0.025 : 0)) - v.bodyPitch) * 7 * dt;
         v.visualSteer += (steerInput * 0.42 - v.visualSteer) * 14 * dt;
 
-        const isBurnout = isAccelerating && v.speed < 2.2 && v.speed > 0.1;
-        if (v.isDrifting || isBurnout) {
-            emitSmoke(v.isDrifting, isBurnout);
+        const isBurnout = (isAccelerating || nitroTimer > 0) && v.speed < 2.2 && v.speed > 0.1;
+        if (v.isDrifting || isBurnout || v.speed > 1.2) {
+            emitSmoke(v.isDrifting || nitroTimer > 0, isBurnout);
         }
 
         const displaySpeed = Math.round(v.speed * 5);
@@ -3174,6 +3249,14 @@
                     const flicker = 1.0 + Math.sin(time * 12) * 0.12;
                     ud.fireMesh.scale.set(1, flicker, 1);
                     ud.firePool.material.opacity = dayNightRatio > 0.1 ? 0.22 * dayNightRatio * flicker : 0;
+                    if (ud.campers) {
+                        for (let c = 0; c < ud.campers.length; c++) {
+                            ud.campers[c].rotation.z = Math.sin(time * 2.2 + c * 1.7) * 0.05;
+                        }
+                    }
+                } else if (ud.type === 'cyberPylon' && ud.crystal) {
+                    ud.crystal.rotation.y = time * 1.8 + ud.timeOffset;
+                    ud.crystal.position.y = 1.9 + Math.sin(time * 3.0 + ud.timeOffset) * 0.22;
                 } else if (ud.type === 'deer' && ud.neck) {
                     ud.neck.rotation.x = -0.3 + Math.sin(time * 1.5 + m.position.x * 0.5) * 0.38;
                 } else if (ud.type === 'bird') {
@@ -3311,7 +3394,7 @@
         const w = window.innerWidth;
         const h = window.innerHeight;
         const a = w / h;
-        const f = 20;
+        const f = 15.5;
         camera.left = -f * a;
         camera.right = f * a;
         camera.top = f;

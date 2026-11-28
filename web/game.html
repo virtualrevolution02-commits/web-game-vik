@@ -186,21 +186,26 @@
     #live-hud-bar {
       display: flex;
       align-items: center;
-      gap: 8px;
+      flex-wrap: nowrap;
+      width: max-content;
+      gap: 6px;
       margin-top: 6px;
     }
 
     .live-pill {
       display: inline-flex;
       align-items: center;
-      gap: 6px;
-      background: rgba(0, 0, 0, 0.5);
-      border: 1px solid rgba(255, 255, 255, 0.14);
+      gap: 5px;
+      white-space: nowrap;
+      background: rgba(13, 17, 23, 0.72);
+      -webkit-backdrop-filter: blur(8px);
+      backdrop-filter: blur(8px);
+      border: 1px solid rgba(255, 255, 255, 0.16);
       border-radius: 999px;
-      padding: 4px 10px;
+      padding: 5px 11px;
       font-size: 11px;
       font-weight: 600;
-      color: rgba(255, 255, 255, 0.85);
+      color: rgba(255, 255, 255, 0.92);
       cursor: pointer;
     }
 
@@ -746,12 +751,12 @@
     <div id="world-panel">
       <div class="lb-header">
         <span>Playable World</span>
-        <span id="world-active-label">Neon City</span>
+        <span id="world-active-label">Forest Valley</span>
       </div>
       <div class="world-grid">
-        <button class="car-style-btn active" data-world="neon" onclick="selectWorldTheme('neon')">Neon City</button>
+        <button class="car-style-btn active" data-world="forest" onclick="selectWorldTheme('forest')">Forest Valley</button>
+        <button class="car-style-btn" data-world="neon" onclick="selectWorldTheme('neon')">Neon City</button>
         <button class="car-style-btn" data-world="canyon" onclick="selectWorldTheme('canyon')">Sunset Canyon</button>
-        <button class="car-style-btn" data-world="forest" onclick="selectWorldTheme('forest')">Forest Valley</button>
         <button class="car-style-btn" data-world="auto" onclick="selectWorldTheme('auto')">Auto Tour</button>
       </div>
     </div>
@@ -1027,7 +1032,7 @@
       }
       const savedStyle = localStorage.getItem('vistara_car_style') || 'supercar';
       const savedColor = localStorage.getItem('vistara_car_color') || '#E11D48';
-      const savedWorld = localStorage.getItem('vistara_world_theme') || 'neon';
+      const savedWorld = localStorage.getItem('vistara_world_theme') || 'forest';
       document.querySelectorAll('#car-panel .car-style-btn').forEach(b => b.classList.toggle('active', b.getAttribute('data-style') === savedStyle));
       document.querySelectorAll('#world-panel .car-style-btn').forEach(b => b.classList.toggle('active', b.getAttribute('data-world') === savedWorld));
       document.querySelectorAll('.car-swatch').forEach(b => b.classList.toggle('active', b.getAttribute('data-color') === savedColor));
