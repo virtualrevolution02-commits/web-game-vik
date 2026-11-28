@@ -63,6 +63,7 @@ async function testVercelAndHTMLContracts() {
     assert.ok(gameJs.includes('frontWheelPivots') && gameJs.includes('lerpVectors(v.prevPos, v.pos, alpha)'), 'Physics interpolation and front wheel steering should be present');
     assert.ok(!gameJs.includes('new THREE.PointLight(0xFFEE88'), 'Lampposts must not spawn dynamic PointLights');
     assert.ok(gameJs.includes('handTracking.steerValue = (dy / Math.max(dx, 0.1)) * 15.0;'), 'Two-hand steering up/down should be inverted to match wheel tilt');
+    assert.ok(gameJs.includes('buildVehicle') && gameJs.includes('extrudeSideProfile'), 'Sculpted car builder should exist');
 
     console.log('✓ Vercel config & frontend contract checks passed');
 }

@@ -230,6 +230,69 @@
       display: block;
     }
 
+    #car-panel {
+      display: none;
+      margin-top: 6px;
+      width: 230px;
+      background: rgba(13, 17, 23, 0.88);
+      -webkit-backdrop-filter: blur(12px);
+      backdrop-filter: blur(12px);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 12px;
+      padding: 10px 12px;
+      font-size: 12px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+    }
+
+    #car-panel.open {
+      display: block;
+    }
+
+    .car-style-grid {
+      display: flex;
+      gap: 6px;
+      margin-bottom: 10px;
+    }
+
+    .car-style-btn {
+      flex: 1;
+      padding: 6px 4px;
+      border-radius: 7px;
+      border: 1px solid rgba(255, 255, 255, 0.15);
+      background: rgba(255, 255, 255, 0.06);
+      color: rgba(255, 255, 255, 0.85);
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+
+    .car-style-btn.active {
+      border-color: #5eead4;
+      background: rgba(94, 234, 212, 0.2);
+      color: #5eead4;
+    }
+
+    .car-color-row {
+      display: flex;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .car-swatch {
+      width: 26px;
+      height: 26px;
+      border-radius: 50%;
+      border: 2px solid rgba(255, 255, 255, 0.25);
+      cursor: pointer;
+      transition: transform 0.15s, border-color 0.15s;
+    }
+
+    .car-swatch.active {
+      transform: scale(1.12);
+      border-color: #ffffff;
+    }
+
     .lb-header {
       font-size: 11px;
       font-weight: 700;
@@ -599,15 +662,37 @@
       </div>
     </div>
 
-    <!-- Live Online & Leaderboard Pill -->
+    <!-- Live Online, Garage & Leaderboard Pill -->
     <div id="live-hud-bar">
       <div id="live-online-pill" class="live-pill" title="Active live connections" style="display: none;">
         <span class="live-pill-dot"></span>
         <span id="live-online-count">1 online</span>
       </div>
+      <button id="car-toggle" class="live-pill" type="button" onclick="toggleCarPanel()">
+        Car
+      </button>
       <button id="leaderboard-toggle" class="live-pill" type="button" onclick="toggleLeaderboard()">
         Top Drivers
       </button>
+    </div>
+    <div id="car-panel">
+      <div class="lb-header">
+        <span>Garage</span>
+        <span id="car-active-label">GT Supercar</span>
+      </div>
+      <div class="car-style-grid">
+        <button class="car-style-btn active" data-style="supercar" onclick="selectCarStyle('supercar')">Supercar</button>
+        <button class="car-style-btn" data-style="cyber" onclick="selectCarStyle('cyber')">Cyber</button>
+        <button class="car-style-btn" data-style="rally" onclick="selectCarStyle('rally')">Rally</button>
+      </div>
+      <div class="car-color-row">
+        <button class="car-swatch active" data-color="#E11D48" style="background:#E11D48;" title="Crimson" onclick="selectCarColor('#E11D48')"></button>
+        <button class="car-swatch" data-color="#06B6D4" style="background:#06B6D4;" title="Cyber Cyan" onclick="selectCarColor('#06B6D4')"></button>
+        <button class="car-swatch" data-color="#10B981" style="background:#10B981;" title="Emerald" onclick="selectCarColor('#10B981')"></button>
+        <button class="car-swatch" data-color="#F59E0B" style="background:#F59E0B;" title="Solar Gold" onclick="selectCarColor('#F59E0B')"></button>
+        <button class="car-swatch" data-color="#6366F1" style="background:#6366F1;" title="Indigo" onclick="selectCarColor('#6366F1')"></button>
+        <button class="car-swatch" data-color="#F8FAFC" style="background:#F8FAFC;" title="Pearl White" onclick="selectCarColor('#F8FAFC')"></button>
+      </div>
     </div>
     <div id="leaderboard-panel">
       <div class="lb-header">
@@ -677,7 +762,34 @@
     }
 
     let _lbPollTimer = null;
+    function toggleCarPanel() {
+      const carPanel = document.getElementById('car-panel');
+      const lbPanel = document.getElementById('leaderboard-panel');
+      if (lbPanel && lbPanel.classList.contains('open')) toggleLeaderboard();
+      if (carPanel) carPanel.classList.toggle('open');
+    }
+
+    function selectCarStyle(style) {
+      document.querySelectorAll('.car-style-btn').forEach(b => {
+        b.classList.toggle('active', b.getAttribute('data-style') === style);
+      });
+      const lbl = document.getElementById('car-active-label');
+      if (lbl) {
+        lbl.textContent = style === 'cyber' ? 'Cyber Wedge' : (style === 'rally' ? 'Drift Rally' : 'GT Supercar');
+      }
+      if (window.setCarStyle) window.setCarStyle(style);
+    }
+
+    function selectCarColor(hex) {
+      document.querySelectorAll('.car-swatch').forEach(b => {
+        b.classList.toggle('active', b.getAttribute('data-color') === hex);
+      });
+      if (window.setCarColor) window.setCarColor(hex);
+    }
+
     function toggleLeaderboard() {
+      const carPanel = document.getElementById('car-panel');
+      if (carPanel) carPanel.classList.remove('open');
       const panel = document.getElementById('leaderboard-panel');
       if (!panel) return;
       panel.classList.toggle('open');
@@ -801,6 +913,12 @@
       if (savedUser) {
         startGameFlow();
       }
+      const savedStyle = localStorage.getItem('vistara_car_style') || 'supercar';
+      const savedColor = localStorage.getItem('vistara_car_color') || '#E11D48';
+      document.querySelectorAll('.car-style-btn').forEach(b => b.classList.toggle('active', b.getAttribute('data-style') === savedStyle));
+      document.querySelectorAll('.car-swatch').forEach(b => b.classList.toggle('active', b.getAttribute('data-color') === savedColor));
+      const lbl = document.getElementById('car-active-label');
+      if (lbl) lbl.textContent = savedStyle === 'cyber' ? 'Cyber Wedge' : (savedStyle === 'rally' ? 'Drift Rally' : 'GT Supercar');
       ['signin-email', 'signin-password'].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.addEventListener('keydown', (e) => { if (e.key === 'Enter') signIn(); });
