@@ -2121,7 +2121,7 @@
                 const rightHand = sortedHands[1][9];
                 const dx = rightHand.x - leftHand.x;
                 const dy = rightHand.y - leftHand.y;
-                handTracking.steerValue = -(dy / Math.max(dx, 0.1)) * 15.0;
+                handTracking.steerValue = (dy / Math.max(dx, 0.1)) * 15.0;
                 handTracking.lastX = (leftHand.x + rightHand.x) / 2;
             } else {
                 const landmarks = results.multiHandLandmarks[0];

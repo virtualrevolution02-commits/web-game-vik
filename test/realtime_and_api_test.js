@@ -54,11 +54,15 @@ async function testVercelAndHTMLContracts() {
     assert.ok(catchAll && catchAll.source.includes('mobile\\.js'), 'vercel rewrite must exclude mobile.js');
     assert.ok(catchAll && catchAll.source.includes('game\\.js'), 'vercel rewrite must exclude game.js');
 
+    const gameHtml = fs.readFileSync(path.join(__dirname, '..', 'web', 'game.html'), 'utf8');
+    assert.ok(gameHtml.includes('#game-canvas {'), 'game.html must scope full-viewport CSS to #game-canvas, not all <canvas> tags');
+
     const gameJs = fs.readFileSync(path.join(__dirname, '..', 'web', 'game.js'), 'utf8');
     assert.ok(!gameJs.includes('5000);'), 'Artificial 5s loading timeout should be removed');
     assert.ok(gameJs.includes('startSocketIOHost') && gameJs.includes('startPeerJSHost'), 'Both Socket.IO and PeerJS fallback should exist');
     assert.ok(gameJs.includes('frontWheelPivots') && gameJs.includes('lerpVectors(v.prevPos, v.pos, alpha)'), 'Physics interpolation and front wheel steering should be present');
     assert.ok(!gameJs.includes('new THREE.PointLight(0xFFEE88'), 'Lampposts must not spawn dynamic PointLights');
+    assert.ok(gameJs.includes('handTracking.steerValue = (dy / Math.max(dx, 0.1)) * 15.0;'), 'Two-hand steering up/down should be inverted to match wheel tilt');
 
     console.log('✓ Vercel config & frontend contract checks passed');
 }
