@@ -154,6 +154,87 @@
     let currentFps = 60;
     let wasMovingForSave = false;
 
+    // ─── PLAYABLE GAMING WORLDS & ARCADE STATE ─────────────────────────────────
+    const THEMES = {
+        neon: {
+            label: 'Neon City',
+            ground: 0x101124,
+            grid: 0x06B6D4,
+            gridOpacity: 0.22,
+            sky: 0x09081B,
+            fogDensity: 0.012,
+            road: 0x1A1D32,
+            line: 0x22D3EE,
+            rumbleA: 0xEC4899,
+            rumbleB: 0x22D3EE,
+            dirLight: 0xB8C7FF,
+            dirIntensity: 0.72,
+            ambient: 0x8B93D6,
+            ambientIntensity: 0.65,
+            hemi: 0x6366F1,
+        },
+        canyon: {
+            label: 'Sunset Canyon',
+            ground: 0xD97742,
+            grid: 0x9A3412,
+            gridOpacity: 0.0,
+            sky: 0xFF8A5B,
+            fogDensity: 0.010,
+            road: 0x44403C,
+            line: 0xFBBF24,
+            rumbleA: 0xDC2626,
+            rumbleB: 0xFDE68A,
+            dirLight: 0xFFD9B3,
+            dirIntensity: 0.92,
+            ambient: 0xFFC299,
+            ambientIntensity: 0.62,
+            hemi: 0xFB923C,
+        },
+        forest: {
+            label: 'Forest Valley',
+            ground: 0x4CAF50,
+            grid: 0x388E3C,
+            gridOpacity: 0.0,
+            sky: 0x87CEEB,
+            fogDensity: 0.011,
+            road: 0x555555,
+            line: 0xFFFFFF,
+            rumbleA: 0xCC2222,
+            rumbleB: 0xFFFFFF,
+            dirLight: 0xFFFFFF,
+            dirIntensity: 0.85,
+            ambient: 0xFFFFFF,
+            ambientIntensity: 0.65,
+            hemi: 0x88BBFF,
+        },
+    };
+
+    let activeWorldMode = localStorage.getItem('vistara_world_theme') || 'neon';
+    let currentEffectiveTheme = activeWorldMode === 'auto' ? 'neon' : activeWorldMode;
+    let arcadeScore = 0;
+    let bonusScore = 0;
+    let nitroTimer = 0;
+    let orbCombo = 0;
+    let lastOrbAt = 0;
+    const roadInteractives = [];
+    let toastHideTimer = null;
+
+    function getEffectiveTheme() {
+        if (activeWorldMode !== 'auto') return activeWorldMode in THEMES ? activeWorldMode : 'neon';
+        const order = ['neon', 'canyon', 'forest'];
+        const idx = Math.floor(vehicle.distTravelled / 350) % order.length;
+        return order[idx];
+    }
+
+    function showBonusToast(text) {
+        const el = document.getElementById('hud-bonus-toast');
+        if (!el) return;
+        el.textContent = text;
+        el.classList.add('show');
+        if (toastHideTimer) clearTimeout(toastHideTimer);
+        toastHideTimer = setTimeout(() => el.classList.remove('show'), 1400);
+    }
+
     // ─── UTILS ────────────────────────────────────────────────────────────────
     function sendMessageToFlutter(message) {
         if (window.flutter_inappwebview) {
@@ -241,6 +322,19 @@
         (c) => new THREE.MeshBasicMaterial({ color: c, side: THREE.DoubleSide })
     );
 
+    // Gaming theme shared materials
+    const _cyberTowerMats = [0x1E2238, 0x16192B, 0x252A45].map((c) => new THREE.MeshPhongMaterial({ color: c, flatShading: true }));
+    const _cyberNeonMats = [0x22D3EE, 0xEC4899, 0xA855F7, 0xFACC15].map((c) => new THREE.MeshBasicMaterial({ color: c }));
+    const _canyonMats = [0xB45309, 0xC2410C, 0x9A3412, 0xD97706].map((c) => new THREE.MeshPhongMaterial({ color: c, flatShading: true }));
+    const _cactusMat = new THREE.MeshPhongMaterial({ color: 0x15803D, flatShading: true });
+    const _orbMat = new THREE.MeshBasicMaterial({ color: 0xFACC15 });
+    const _orbRingMat = new THREE.MeshBasicMaterial({ color: 0x22D3EE, transparent: true, opacity: 0.75 });
+    const _boostMat = new THREE.MeshBasicMaterial({ color: 0x22D3EE });
+    const _boostCoreMat = new THREE.MeshBasicMaterial({ color: 0xFACC15 });
+    const _gatePillarMat = new THREE.MeshPhongMaterial({ color: 0x1E293B, flatShading: true });
+    const _gateStripDefaultMat = new THREE.MeshBasicMaterial({ color: 0xEC4899 });
+    const _gateStripHitMat = new THREE.MeshBasicMaterial({ color: 0x10B981 });
+
     const _grassUniforms = { uCarPosition: { value: new THREE.Vector3() } };
     _stemMat.onBeforeCompile = (shader) => {
         shader.uniforms.uCarPosition = _grassUniforms.uCarPosition;
@@ -295,10 +389,20 @@
         birdBody: new THREE.ConeGeometry(0.1, 0.4, 4),
         birdWing: new THREE.BoxGeometry(0.5, 0.02, 0.15),
         butterflyWing: new THREE.PlaneGeometry(0.22, 0.22),
+        unitBox: new THREE.BoxGeometry(1, 1, 1),
+        orb: new THREE.OctahedronGeometry(0.52, 0),
+        orbRing: new THREE.TorusGeometry(0.75, 0.06, 6, 16),
+        boostPlate: new THREE.BoxGeometry(2.6, 0.04, 3.6),
+        boostArrow: new THREE.BoxGeometry(1.6, 0.05, 0.9),
+        gatePillar: new THREE.BoxGeometry(0.45, 5.2, 0.45),
+        gateBar: new THREE.BoxGeometry(9.6, 0.55, 0.45),
+        gateStrip: new THREE.BoxGeometry(9.0, 0.22, 0.52),
+        cactusArm: new THREE.CylinderGeometry(0.16, 0.18, 1.0, 6),
     };
     _geo.lampPool.rotateX(-Math.PI / 2);
     _geo.birdBody.rotateX(Math.PI / 2);
     _geo.butterflyWing.rotateX(Math.PI / 2);
+    _geo.orbRing.rotateX(Math.PI / 2);
 
     // ─── LEAF POOL ────────────────────────────────────────────────────────────
     let leafPool;
@@ -518,24 +622,27 @@
 
     // ─── GROUND ────────────────────────────────────────────────────────────────
     function createGround() {
+        const themeCfg = THEMES[currentEffectiveTheme] || THEMES.neon;
         const geo = new THREE.PlaneGeometry(500, 500);
-        const mat = new THREE.MeshPhongMaterial({ color: CFG.GROUND_COLOR, flatShading: true });
+        const mat = new THREE.MeshPhongMaterial({ color: themeCfg.ground, flatShading: true });
         groundMesh = new THREE.Mesh(geo, mat);
         groundMesh.rotation.x = -Math.PI / 2;
         groundMesh.position.y = -0.02;
         groundMesh.receiveShadow = true;
         scene.add(groundMesh);
 
-        const gridGeo = new THREE.PlaneGeometry(500, 500, 30, 30);
+        const gridGeo = new THREE.PlaneGeometry(500, 500, 42, 42);
         const gridMat = new THREE.MeshBasicMaterial({
-            color: CFG.GROUND_GRID,
+            color: themeCfg.grid,
             wireframe: true,
             transparent: true,
-            opacity: 0.08,
+            opacity: themeCfg.gridOpacity,
         });
         gridMesh = new THREE.Mesh(gridGeo, gridMat);
         gridMesh.rotation.x = -Math.PI / 2;
-        gridMesh.position.y = -0.01;
+        gridMesh.position.y = -0.005;
+        gridMesh.visible = themeCfg.gridOpacity > 0;
+        scene.add(gridMesh);
     }
 
     // ─── SCULPTED CAR BUILDER (GT SUPERCAR / CYBER WEDGE / DRIFT RALLY) ───────
@@ -982,62 +1089,170 @@
         scene.add(starField);
     }
 
+    function applyThemeColorsToGroundAndRoad() {
+        const cfg = THEMES[currentEffectiveTheme] || THEMES.neon;
+        if (groundMesh) groundMesh.material.color.setHex(cfg.ground);
+        if (gridMesh) {
+            gridMesh.material.color.setHex(cfg.grid);
+            gridMesh.material.opacity = cfg.gridOpacity;
+            gridMesh.visible = cfg.gridOpacity > 0;
+        }
+        if (rebuildRoadMeshes._roadMat) {
+            rebuildRoadMeshes._roadMat.color.setHex(cfg.road);
+            rebuildRoadMeshes._lineMat.color.setHex(cfg.line);
+            rebuildRoadMeshes._rumbleRedMat.color.setHex(cfg.rumbleA);
+            rebuildRoadMeshes._rumbleBMat.color.setHex(cfg.rumbleB);
+        }
+    }
+
+    function clearWorldForTheme() {
+        for (const mesh of roadMeshes.values()) {
+            scene.remove(mesh);
+            mesh.traverse((c) => {
+                if (c.geometry && !c.userData.sharedGeo) c.geometry.dispose();
+            });
+        }
+        roadMeshes.clear();
+        roadInteractives.length = 0;
+
+        for (const cellData of worldObjects.values()) {
+            const meshes = cellData.meshes || [];
+            for (let i = 0; i < meshes.length; i++) {
+                const m = meshes[i];
+                scene.remove(m);
+                if (m.userData.type && objPools[m.userData.type]) {
+                    objPools[m.userData.type].push(m);
+                }
+            }
+        }
+        worldObjects.clear();
+        if (grassInstances) {
+            grassInstances.count = 0;
+            grassInstances.instanceMatrix.needsUpdate = true;
+        }
+        if (flowerStemInstances) {
+            flowerStemInstances.count = 0;
+            flowerStemInstances.instanceMatrix.needsUpdate = true;
+        }
+        for (let i = 0; i < flowerHeadInstances.length; i++) {
+            flowerHeadInstances[i].count = 0;
+            flowerHeadInstances[i].instanceMatrix.needsUpdate = true;
+        }
+    }
+
+    window.setWorldTheme = function (mode) {
+        activeWorldMode = mode || 'neon';
+        localStorage.setItem('vistara_world_theme', activeWorldMode);
+        currentEffectiveTheme = getEffectiveTheme();
+        if (scene) {
+            clearWorldForTheme();
+            applyThemeColorsToGroundAndRoad();
+            updateRoad();
+            updateWorldObjects();
+            showBonusToast(`ZONE: ${THEMES[currentEffectiveTheme].label.toUpperCase()}`);
+        }
+    };
+
     function updateAtmosphere(time) {
+        const nextTheme = getEffectiveTheme();
+        if (nextTheme !== currentEffectiveTheme) {
+            currentEffectiveTheme = nextTheme;
+            clearWorldForTheme();
+            applyThemeColorsToGroundAndRoad();
+            updateRoad();
+            updateWorldObjects();
+            showBonusToast(`ENTERING ${THEMES[currentEffectiveTheme].label.toUpperCase()}`);
+        }
+
         const sunX = vehicle.renderPos.x + 60;
-        const sunY = 55 - dayNightRatio * 80;
         const sunZ = vehicle.renderPos.z - 40;
-        sunMesh.position.set(sunX, sunY, sunZ);
-        sunMesh.material.opacity = (1.0 - dayNightRatio) * 0.9;
-        if (sunCoreMesh) {
-            sunCoreMesh.position.set(sunX, sunY, sunZ);
-            sunCoreMesh.material.opacity = (1.0 - dayNightRatio) * 0.95;
-        }
 
-        if (starField) {
-            starField.position.set(vehicle.renderPos.x, 0, vehicle.renderPos.z);
-            starField.material.opacity = dayNightRatio * (0.4 + Math.sin(time * 0.5) * 0.2);
-        }
-
-        // Zero-allocation color interpolation
-        if (cyclePhase < 0.4) {
-            _skyCol.copy(DAY_SKY);
-            _lightCol.copy(DAY_LIGHT);
-            _hemiCol.copy(DAY_HEMI_SKY);
-        } else if (cyclePhase < 0.45) {
-            const t = (cyclePhase - 0.4) / 0.05;
-            _skyCol.copy(DAY_SKY).lerp(SUNSET_SKY, t);
-            _lightCol.copy(DAY_LIGHT).lerp(SUNSET_LIGHT, t);
-            _hemiCol.copy(DAY_HEMI_SKY).lerp(SUNSET_HEMI_SKY, t);
-        } else if (cyclePhase < 0.5) {
-            const t = (cyclePhase - 0.45) / 0.05;
-            _skyCol.copy(SUNSET_SKY).lerp(NIGHT_SKY, t);
-            _lightCol.copy(SUNSET_LIGHT).lerp(NIGHT_LIGHT, t);
-            _hemiCol.copy(SUNSET_HEMI_SKY).lerp(NIGHT_HEMI_SKY, t);
-        } else if (cyclePhase < 0.9) {
-            _skyCol.copy(NIGHT_SKY);
-            _lightCol.copy(NIGHT_LIGHT);
-            _hemiCol.copy(NIGHT_HEMI_SKY);
-        } else if (cyclePhase < 0.95) {
-            const t = (cyclePhase - 0.9) / 0.05;
-            _skyCol.copy(NIGHT_SKY).lerp(SUNRISE_SKY, t);
-            _lightCol.copy(NIGHT_LIGHT).lerp(SUNRISE_LIGHT, t);
-            _hemiCol.copy(NIGHT_HEMI_SKY).lerp(SUNRISE_HEMI_SKY, t);
+        if (currentEffectiveTheme === 'neon') {
+            dayNightRatio = 0.85; // Cyber midnight ambience so neon trims & headlights glow!
+            const cfg = THEMES.neon;
+            if (sunMesh) sunMesh.material.opacity = 0;
+            if (sunCoreMesh) sunCoreMesh.material.opacity = 0;
+            if (starField) {
+                starField.position.set(vehicle.renderPos.x, 0, vehicle.renderPos.z);
+                starField.material.opacity = 0.55 + Math.sin(time * 0.6) * 0.15;
+            }
+            _skyCol.setHex(cfg.sky);
+            _lightCol.setHex(cfg.dirLight);
+            _hemiCol.setHex(cfg.hemi);
+            dirLight.intensity = cfg.dirIntensity;
+            ambientLight.intensity = cfg.ambientIntensity;
+            scene.fog.density = cfg.fogDensity;
+        } else if (currentEffectiveTheme === 'canyon') {
+            dayNightRatio = 0.15;
+            const cfg = THEMES.canyon;
+            if (sunMesh) {
+                sunMesh.position.set(sunX, 34, sunZ);
+                sunMesh.material.opacity = 0.95;
+            }
+            if (sunCoreMesh) {
+                sunCoreMesh.position.set(sunX, 34, sunZ);
+                sunCoreMesh.material.opacity = 0.95;
+            }
+            if (starField) starField.material.opacity = 0;
+            _skyCol.setHex(cfg.sky);
+            _lightCol.setHex(cfg.dirLight);
+            _hemiCol.setHex(cfg.hemi);
+            dirLight.intensity = cfg.dirIntensity;
+            ambientLight.intensity = cfg.ambientIntensity;
+            scene.fog.density = cfg.fogDensity;
         } else {
-            const t = (cyclePhase - 0.95) / 0.05;
-            _skyCol.copy(SUNRISE_SKY).lerp(DAY_SKY, t);
-            _lightCol.copy(SUNRISE_LIGHT).lerp(DAY_LIGHT, t);
-            _hemiCol.copy(SUNRISE_HEMI_SKY).lerp(DAY_HEMI_SKY, t);
+            // Forest Valley: full dynamic day/sunset/night/sunrise cycle
+            const sunY = 55 - dayNightRatio * 80;
+            sunMesh.position.set(sunX, sunY, sunZ);
+            sunMesh.material.opacity = (1.0 - dayNightRatio) * 0.9;
+            if (sunCoreMesh) {
+                sunCoreMesh.position.set(sunX, sunY, sunZ);
+                sunCoreMesh.material.opacity = (1.0 - dayNightRatio) * 0.95;
+            }
+            if (starField) {
+                starField.position.set(vehicle.renderPos.x, 0, vehicle.renderPos.z);
+                starField.material.opacity = dayNightRatio * (0.4 + Math.sin(time * 0.5) * 0.2);
+            }
+
+            if (cyclePhase < 0.4) {
+                _skyCol.copy(DAY_SKY);
+                _lightCol.copy(DAY_LIGHT);
+                _hemiCol.copy(DAY_HEMI_SKY);
+            } else if (cyclePhase < 0.45) {
+                const t = (cyclePhase - 0.4) / 0.05;
+                _skyCol.copy(DAY_SKY).lerp(SUNSET_SKY, t);
+                _lightCol.copy(DAY_LIGHT).lerp(SUNSET_LIGHT, t);
+                _hemiCol.copy(DAY_HEMI_SKY).lerp(SUNSET_HEMI_SKY, t);
+            } else if (cyclePhase < 0.5) {
+                const t = (cyclePhase - 0.45) / 0.05;
+                _skyCol.copy(SUNSET_SKY).lerp(NIGHT_SKY, t);
+                _lightCol.copy(SUNSET_LIGHT).lerp(NIGHT_LIGHT, t);
+                _hemiCol.copy(SUNSET_HEMI_SKY).lerp(NIGHT_HEMI_SKY, t);
+            } else if (cyclePhase < 0.9) {
+                _skyCol.copy(NIGHT_SKY);
+                _lightCol.copy(NIGHT_LIGHT);
+                _hemiCol.copy(NIGHT_HEMI_SKY);
+            } else if (cyclePhase < 0.95) {
+                const t = (cyclePhase - 0.9) / 0.05;
+                _skyCol.copy(NIGHT_SKY).lerp(SUNRISE_SKY, t);
+                _lightCol.copy(NIGHT_LIGHT).lerp(SUNRISE_LIGHT, t);
+                _hemiCol.copy(NIGHT_HEMI_SKY).lerp(SUNRISE_HEMI_SKY, t);
+            } else {
+                const t = (cyclePhase - 0.95) / 0.05;
+                _skyCol.copy(SUNRISE_SKY).lerp(DAY_SKY, t);
+                _lightCol.copy(SUNRISE_LIGHT).lerp(DAY_LIGHT, t);
+                _hemiCol.copy(SUNRISE_HEMI_SKY).lerp(DAY_HEMI_SKY, t);
+            }
+            scene.fog.density = 0.011 + dayNightRatio * 0.005;
+            dirLight.intensity = 0.78 - dayNightRatio * 0.48;
+            ambientLight.intensity = 0.65 - dayNightRatio * 0.35;
         }
 
         renderer.setClearColor(_skyCol);
         scene.fog.color.copy(_skyCol);
-        scene.fog.density = 0.011 + dayNightRatio * 0.005;
-
         dirLight.color.copy(_lightCol);
-        dirLight.intensity = 0.78 - dayNightRatio * 0.48;
 
-        // Texel-snapped directional shadow camera anchor (eliminates shadow crawl/shimmer)
-        const shadowSpan = 68; // [-34, 34]
+        const shadowSpan = 68;
         const texelSize = shadowSpan / 1024;
         const snapX = Math.round(vehicle.renderPos.x / texelSize) * texelSize;
         const snapZ = Math.round(vehicle.renderPos.z / texelSize) * texelSize;
@@ -1047,7 +1262,6 @@
 
         _windUniforms.uTime.value = time;
         ambientLight.color.copy(_lightCol);
-        ambientLight.intensity = 0.65 - dayNightRatio * 0.35;
         hemiLight.color.copy(_hemiCol);
     }
 
@@ -1104,14 +1318,27 @@
                 roadMeshes.delete(idx);
             }
         }
+        // Purge far interactive pickups/gates
+        for (let k = roadInteractives.length - 1; k >= 0; k--) {
+            const item = roadInteractives[k];
+            const dx = item.x - vehicle.pos.x;
+            const dz = item.z - vehicle.pos.z;
+            if (dx * dx + dz * dz > 110 * 110) {
+                roadInteractives.splice(k, 1);
+            }
+        }
+
+        const themeCfg = THEMES[currentEffectiveTheme] || THEMES.neon;
         if (!rebuildRoadMeshes._roadMat) {
-            rebuildRoadMeshes._roadMat = new THREE.MeshPhongMaterial({ color: CFG.ROAD_COLOR, flatShading: true });
-            rebuildRoadMeshes._lineMat = new THREE.MeshBasicMaterial({ color: 0xFFFFFF });
-            rebuildRoadMeshes._rumbleRedMat = new THREE.MeshBasicMaterial({ color: 0xCC2222 });
+            rebuildRoadMeshes._roadMat = new THREE.MeshPhongMaterial({ color: themeCfg.road, flatShading: true });
+            rebuildRoadMeshes._lineMat = new THREE.MeshBasicMaterial({ color: themeCfg.line });
+            rebuildRoadMeshes._rumbleRedMat = new THREE.MeshBasicMaterial({ color: themeCfg.rumbleA });
+            rebuildRoadMeshes._rumbleBMat = new THREE.MeshBasicMaterial({ color: themeCfg.rumbleB });
         }
         const roadMat = rebuildRoadMeshes._roadMat;
         const lineMat = rebuildRoadMeshes._lineMat;
         const rumbleRedMat = rebuildRoadMeshes._rumbleRedMat;
+        const rumbleBMat = rebuildRoadMeshes._rumbleBMat;
 
         const startIdx = Math.max(0, lastClosestRoadIdx - 20);
         for (let i = startIdx; i < roadPoints.length - 1; i++) {
@@ -1172,7 +1399,7 @@
 
             const rumbDist = hw - 0.15;
             const rumbW = 0.3;
-            const rumbMat = i % 2 === 0 ? rumbleRedMat : lineMat;
+            const rumbMat = i % 2 === 0 ? rumbleRedMat : rumbleBMat;
             const rumbGeo = new THREE.BufferGeometry();
             rumbGeo.setAttribute('position', new THREE.Float32BufferAttribute([
                 a.x - nx * rumbDist - nx * rumbW, 0.012, a.z - nz * rumbDist - nz * rumbW,
@@ -1193,6 +1420,55 @@
                 lamp.position.set(a.x + nx * (hw + 1.2) * side, 0, a.z + nz * (hw + 1.2) * side);
                 lamp.rotation.y = Math.atan2(nx, nz) + (side === 1 ? Math.PI : 0);
                 g.add(lamp);
+            }
+
+            // Arcade Interactives along the road (after starting segment i >= 2)
+            const segYaw = Math.atan2(dx, dz);
+            const midX = (a.x + b.x) * 0.5;
+            const midZ = (a.z + b.z) * 0.5;
+
+            if (i >= 2 && i % 10 === 0) {
+                const gate = createCheckpointGate();
+                gate.position.set(midX, 0, midZ);
+                gate.rotation.y = segYaw;
+                g.add(gate);
+                roadInteractives.push({
+                    type: 'gate',
+                    x: midX,
+                    z: midZ,
+                    mesh: gate,
+                    strip: gate.userData.strip,
+                    triggered: false,
+                });
+            } else if (i >= 2 && i % 6 === 0) {
+                const laneOffset = ((i / 6) % 2 === 0 ? -1 : 1) * 1.4;
+                const bx = midX + nx * laneOffset;
+                const bz = midZ + nz * laneOffset;
+                const pad = createBoostPad();
+                pad.position.set(bx, 0.02, bz);
+                pad.rotation.y = segYaw;
+                g.add(pad);
+                roadInteractives.push({
+                    type: 'boost',
+                    x: bx,
+                    z: bz,
+                    mesh: pad,
+                    triggeredAt: 0,
+                });
+            } else if (i >= 2 && i % 3 === 0) {
+                const laneOffset = ((i % 2 === 0) ? 1 : -1) * 1.7;
+                const ox = midX + nx * laneOffset;
+                const oz = midZ + nz * laneOffset;
+                const orb = createArcadeOrb();
+                orb.position.set(ox, 0.85, oz);
+                g.add(orb);
+                roadInteractives.push({
+                    type: 'orb',
+                    x: ox,
+                    z: oz,
+                    mesh: orb,
+                    triggered: false,
+                });
             }
 
             scene.add(g);
@@ -1219,7 +1495,18 @@
     }
 
     // ─── WORLD GENERATION (POOLED & SHARED GEOMETRIES) ───────────────────────
-    const objPools = { tree: [], rock: [], bush: [], deer: [], bird: [], butterfly: [] };
+    const objPools = {
+        tree: [],
+        rock: [],
+        bush: [],
+        deer: [],
+        bird: [],
+        butterfly: [],
+        cyberTower: [],
+        cyberPylon: [],
+        canyonMesa: [],
+        cactus: [],
+    };
     function getPooled(type, createFn, rng) {
         let obj;
         if (objPools[type] && objPools[type].length > 0) {
@@ -1237,6 +1524,7 @@
         const playerCellZ = Math.floor(vehicle.pos.z / CFG.CELL_SIZE);
         const cellRange = Math.ceil(CFG.SPAWN_RADIUS / CFG.CELL_SIZE);
         let foliageChanged = false;
+        const theme = currentEffectiveTheme;
 
         for (let cx = playerCellX - cellRange; cx <= playerCellX + cellRange; cx++) {
             for (let cz = playerCellZ - cellRange; cz <= playerCellZ + cellRange; cz++) {
@@ -1256,77 +1544,118 @@
 
                 const rng = cellRng(cx, cz);
                 const cellData = { meshes: [], foliage: { grass: [], flowerStems: [], flowerHeads: [[], [], []] } };
-                const objectCount = 8 + Math.floor(rng() * 7);
                 const isRoadside = distToRoad > 9 && distToRoad < 24;
 
-                for (let o = 0; o < objectCount; o++) {
-                    const roll = rng();
-                    const wx = cellWorldX + (rng() - 0.5) * CFG.CELL_SIZE * 0.92;
-                    const wz = cellWorldZ + (rng() - 0.5) * CFG.CELL_SIZE * 0.92;
-
-                    if (roll < 0.10) {
-                        const tree = getPooled('tree', createTree, rng);
-                        tree.position.set(wx, 0, wz);
-                        cellData.meshes.push(tree);
-                    } else if (roll < 0.17) {
-                        const bush = getPooled('bush', createBush, rng);
-                        bush.position.set(wx, 0, wz);
-                        bush.rotation.y = rng() * Math.PI * 2;
-                        cellData.meshes.push(bush);
-                    } else if (roll < 0.185) {
-                        const deer = getPooled('deer', createDeer, rng);
-                        deer.position.set(wx, 0, wz);
-                        deer.rotation.y = rng() * Math.PI * 2;
-                        cellData.meshes.push(deer);
-                    } else if (roll < 0.198) {
-                        const bird = getPooled('bird', createBird, rng);
-                        const by = 4.5 + rng() * 5.0;
-                        bird.position.set(wx, by, wz);
-                        bird.userData.baseX = wx;
-                        bird.userData.baseY = by;
-                        bird.userData.baseZ = wz;
-                        cellData.meshes.push(bird);
-                    } else if (roll < 0.215) {
-                        const butterfly = getPooled('butterfly', createButterfly, rng);
-                        const by = 0.6 + rng() * 1.4;
-                        butterfly.position.set(wx, by, wz);
-                        butterfly.userData.baseX = wx;
-                        butterfly.userData.baseY = by;
-                        butterfly.userData.baseZ = wz;
-                        cellData.meshes.push(butterfly);
-                    } else if (isRoadside) {
-                        if (rng() < 0.005 && !window.hasSpawnedFamilyCamp && vehicle.distTravelled > 180) {
-                            window.hasSpawnedFamilyCamp = true;
-                            const camp = createFamilyCamp();
-                            camp.position.set(wx, 0, wz);
-                            camp.lookAt(cellWorldX, 0, cellWorldZ);
-                            scene.add(camp);
-                            cellData.meshes.push(camp);
-                        } else if (rng() < 0.9) {
-                            const count = 6 + Math.floor(rng() * 5);
-                            for (let i = 0; i < count; i++) {
-                                const h = 0.4 + rng() * 0.7;
-                                const px = wx + (rng() - 0.5) * 0.9;
-                                const pz = wz + (rng() - 0.5) * 0.9;
-                                _m4.makeRotationY(rng() * Math.PI);
-                                _m4Scale.makeScale(1, h, 1);
-                                _m4.premultiply(_m4Scale);
-                                _m4.setPosition(px, 0, pz);
-                                cellData.foliage.grass.push(_m4.clone());
-                                foliageChanged = true;
-                            }
+                if (theme === 'neon') {
+                    const count = 3 + Math.floor(rng() * 4);
+                    for (let o = 0; o < count; o++) {
+                        const roll = rng();
+                        const wx = cellWorldX + (rng() - 0.5) * CFG.CELL_SIZE * 0.88;
+                        const wz = cellWorldZ + (rng() - 0.5) * CFG.CELL_SIZE * 0.88;
+                        if (roll < 0.65) {
+                            const tower = getPooled('cyberTower', createCyberTower, rng);
+                            tower.position.set(wx, 0, wz);
+                            cellData.meshes.push(tower);
                         } else {
-                            const count = 4 + Math.floor(rng() * 4);
-                            for (let i = 0; i < count; i++) {
-                                const h = 0.3 + rng() * 0.4;
-                                const px = wx + (rng() - 0.5) * 1.4;
-                                const pz = wz + (rng() - 0.5) * 1.4;
-                                _m4.makeScale(1, h, 1).setPosition(px, 0, pz);
-                                cellData.foliage.flowerStems.push(_m4.clone());
-                                const pIdx = Math.floor(rng() * 3);
-                                _m4.identity().setPosition(px, h + 0.04, pz);
-                                cellData.foliage.flowerHeads[pIdx].push(_m4.clone());
-                                foliageChanged = true;
+                            const pylon = getPooled('cyberPylon', createCyberPylon, rng);
+                            pylon.position.set(wx, 0, wz);
+                            cellData.meshes.push(pylon);
+                        }
+                    }
+                } else if (theme === 'canyon') {
+                    const count = 4 + Math.floor(rng() * 5);
+                    for (let o = 0; o < count; o++) {
+                        const roll = rng();
+                        const wx = cellWorldX + (rng() - 0.5) * CFG.CELL_SIZE * 0.9;
+                        const wz = cellWorldZ + (rng() - 0.5) * CFG.CELL_SIZE * 0.9;
+                        if (roll < 0.35) {
+                            const mesa = getPooled('canyonMesa', createCanyonMesa, rng);
+                            mesa.position.set(wx, 0, wz);
+                            mesa.rotation.y = rng() * Math.PI * 2;
+                            cellData.meshes.push(mesa);
+                        } else if (roll < 0.72) {
+                            const cactus = getPooled('cactus', createCactus, rng);
+                            cactus.position.set(wx, 0, wz);
+                            cactus.rotation.y = rng() * Math.PI * 2;
+                            cellData.meshes.push(cactus);
+                        } else {
+                            const boulder = getPooled('rock', createRock, rng);
+                            boulder.position.set(wx, 0, wz);
+                            cellData.meshes.push(boulder);
+                        }
+                    }
+                } else {
+                    // Forest Valley
+                    const objectCount = 8 + Math.floor(rng() * 7);
+                    for (let o = 0; o < objectCount; o++) {
+                        const roll = rng();
+                        const wx = cellWorldX + (rng() - 0.5) * CFG.CELL_SIZE * 0.92;
+                        const wz = cellWorldZ + (rng() - 0.5) * CFG.CELL_SIZE * 0.92;
+
+                        if (roll < 0.10) {
+                            const tree = getPooled('tree', createTree, rng);
+                            tree.position.set(wx, 0, wz);
+                            cellData.meshes.push(tree);
+                        } else if (roll < 0.17) {
+                            const bush = getPooled('bush', createBush, rng);
+                            bush.position.set(wx, 0, wz);
+                            bush.rotation.y = rng() * Math.PI * 2;
+                            cellData.meshes.push(bush);
+                        } else if (roll < 0.185) {
+                            const deer = getPooled('deer', createDeer, rng);
+                            deer.position.set(wx, 0, wz);
+                            deer.rotation.y = rng() * Math.PI * 2;
+                            cellData.meshes.push(deer);
+                        } else if (roll < 0.198) {
+                            const bird = getPooled('bird', createBird, rng);
+                            const by = 4.5 + rng() * 5.0;
+                            bird.position.set(wx, by, wz);
+                            bird.userData.baseX = wx;
+                            bird.userData.baseY = by;
+                            bird.userData.baseZ = wz;
+                            cellData.meshes.push(bird);
+                        } else if (roll < 0.215) {
+                            const butterfly = getPooled('butterfly', createButterfly, rng);
+                            const by = 0.6 + rng() * 1.4;
+                            butterfly.position.set(wx, by, wz);
+                            butterfly.userData.baseX = wx;
+                            butterfly.userData.baseY = by;
+                            butterfly.userData.baseZ = wz;
+                            cellData.meshes.push(butterfly);
+                        } else if (isRoadside) {
+                            if (rng() < 0.005 && !window.hasSpawnedFamilyCamp && vehicle.distTravelled > 180) {
+                                window.hasSpawnedFamilyCamp = true;
+                                const camp = createFamilyCamp();
+                                camp.position.set(wx, 0, wz);
+                                camp.lookAt(cellWorldX, 0, cellWorldZ);
+                                scene.add(camp);
+                                cellData.meshes.push(camp);
+                            } else if (rng() < 0.9) {
+                                const count = 6 + Math.floor(rng() * 5);
+                                for (let i = 0; i < count; i++) {
+                                    const h = 0.4 + rng() * 0.7;
+                                    const px = wx + (rng() - 0.5) * 0.9;
+                                    const pz = wz + (rng() - 0.5) * 0.9;
+                                    _m4.makeRotationY(rng() * Math.PI);
+                                    _m4Scale.makeScale(1, h, 1);
+                                    _m4.premultiply(_m4Scale);
+                                    _m4.setPosition(px, 0, pz);
+                                    cellData.foliage.grass.push(_m4.clone());
+                                    foliageChanged = true;
+                                }
+                            } else {
+                                const count = 4 + Math.floor(rng() * 4);
+                                for (let i = 0; i < count; i++) {
+                                    const h = 0.3 + rng() * 0.4;
+                                    const px = wx + (rng() - 0.5) * 1.4;
+                                    const pz = wz + (rng() - 0.5) * 1.4;
+                                    _m4.makeScale(1, h, 1).setPosition(px, 0, pz);
+                                    cellData.foliage.flowerStems.push(_m4.clone());
+                                    const pIdx = Math.floor(rng() * 3);
+                                    _m4.identity().setPosition(px, h + 0.04, pz);
+                                    cellData.foliage.flowerHeads[pIdx].push(_m4.clone());
+                                    foliageChanged = true;
+                                }
                             }
                         }
                     }
@@ -1714,6 +2043,164 @@
         group.userData.isLamp = true;
         group.userData.glow = lampGlow;
         group.userData.groundLight = groundLight;
+        return group;
+    }
+
+    // ─── THEME WORLD OBJECTS & ARCADE PICKUPS ──────────────────────────────────
+    function createCyberTower(rng) {
+        const group = new THREE.Group();
+        const w = 2.4 + rng() * 2.2;
+        const d = 2.4 + rng() * 2.2;
+        const h = 6.5 + rng() * 11.0;
+
+        const mat = _cyberTowerMats[Math.floor(rng() * _cyberTowerMats.length)];
+        const neonMat = _cyberNeonMats[Math.floor(rng() * _cyberNeonMats.length)];
+
+        const tower = new THREE.Mesh(_geo.unitBox, mat);
+        tower.scale.set(w, h, d);
+        tower.position.y = h / 2;
+        tower.castShadow = true;
+        tower.receiveShadow = true;
+        group.add(tower);
+
+        // Glowing horizontal neon rings / windows
+        const bands = 2 + Math.floor(rng() * 3);
+        for (let i = 0; i < bands; i++) {
+            const band = new THREE.Mesh(_geo.unitBox, neonMat);
+            band.scale.set(w + 0.08, 0.22, d + 0.08);
+            band.position.y = h * (0.28 + (i / bands) * 0.62);
+            group.add(band);
+        }
+
+        // Rooftop spire beacon
+        if (rng() > 0.4) {
+            const spire = new THREE.Mesh(_geo.unitBox, neonMat);
+            spire.scale.set(0.16, 1.8, 0.16);
+            spire.position.y = h + 0.9;
+            group.add(spire);
+        }
+        return group;
+    }
+
+    function createCyberPylon(rng) {
+        const group = new THREE.Group();
+        const neonMat = _cyberNeonMats[Math.floor(rng() * _cyberNeonMats.length)];
+        const base = new THREE.Mesh(_geo.unitBox, _cyberTowerMats[0]);
+        base.scale.set(1.1, 0.6, 1.1);
+        base.position.y = 0.3;
+        group.add(base);
+
+        const crystal = new THREE.Mesh(_geo.orb, neonMat);
+        crystal.scale.set(1.1, 1.8, 1.1);
+        crystal.position.y = 2.1;
+        group.add(crystal);
+        return group;
+    }
+
+    function createCanyonMesa(rng) {
+        const group = new THREE.Group();
+        const mat = _canyonMats[Math.floor(rng() * _canyonMats.length)];
+        const matTop = _canyonMats[Math.floor(rng() * _canyonMats.length)];
+
+        const w1 = 3.2 + rng() * 3.0;
+        const d1 = 3.2 + rng() * 3.0;
+        const h1 = 2.2 + rng() * 2.5;
+        const base = new THREE.Mesh(_geo.unitBox, mat);
+        base.scale.set(w1, h1, d1);
+        base.position.y = h1 / 2;
+        base.castShadow = true;
+        base.receiveShadow = true;
+        group.add(base);
+
+        const h2 = 1.6 + rng() * 2.4;
+        const cap = new THREE.Mesh(_geo.unitBox, matTop);
+        cap.scale.set(w1 * 0.66, h2, d1 * 0.66);
+        cap.position.y = h1 + h2 / 2;
+        cap.castShadow = true;
+        group.add(cap);
+        return group;
+    }
+
+    function createCactus(rng) {
+        const group = new THREE.Group();
+        const h = 1.6 + rng() * 1.4;
+        const trunk = new THREE.Mesh(_geo.cactusArm, _cactusMat);
+        trunk.scale.set(1.1, h, 1.1);
+        trunk.position.y = h / 2;
+        trunk.castShadow = true;
+        group.add(trunk);
+
+        for (let s = -1; s <= 1; s += 2) {
+            if (rng() > 0.2) {
+                const armV = new THREE.Mesh(_geo.cactusArm, _cactusMat);
+                armV.scale.set(0.75, 0.75, 0.75);
+                armV.position.set(s * 0.42, h * (0.55 + s * 0.08), 0);
+                group.add(armV);
+                const armH = new THREE.Mesh(_geo.unitBox, _cactusMat);
+                armH.scale.set(0.42, 0.24, 0.24);
+                armH.position.set(s * 0.22, h * (0.42 + s * 0.08), 0);
+                group.add(armH);
+            }
+        }
+        return group;
+    }
+
+    function createRock(rng) {
+        const group = new THREE.Group();
+        const mat = _rockMats[Math.floor(rng() * _rockMats.length)];
+        const s = 0.6 + rng() * 0.9;
+        const rock = new THREE.Mesh(_geo.rock, mat);
+        rock.scale.set(s * 1.2, s * 0.75, s);
+        rock.position.y = s * 0.35;
+        rock.rotation.set(rng() * 0.4, rng() * Math.PI, rng() * 0.4);
+        rock.castShadow = true;
+        group.add(rock);
+        return group;
+    }
+
+    function createArcadeOrb() {
+        const group = new THREE.Group();
+        const gem = new THREE.Mesh(_geo.orb, _orbMat);
+        gem.userData.sharedGeo = true;
+        group.add(gem);
+        const ring = new THREE.Mesh(_geo.orbRing, _orbRingMat);
+        ring.userData.sharedGeo = true;
+        group.add(ring);
+        return group;
+    }
+
+    function createBoostPad() {
+        const group = new THREE.Group();
+        const plate = new THREE.Mesh(_geo.boostPlate, _boostMat);
+        plate.userData.sharedGeo = true;
+        group.add(plate);
+        for (let i = -1; i <= 1; i++) {
+            const bar = new THREE.Mesh(_geo.boostArrow, _boostCoreMat);
+            bar.position.set(0, 0.03, i * 1.05);
+            bar.userData.sharedGeo = true;
+            group.add(bar);
+        }
+        return group;
+    }
+
+    function createCheckpointGate() {
+        const group = new THREE.Group();
+        for (let s = -1; s <= 1; s += 2) {
+            const pillar = new THREE.Mesh(_geo.gatePillar, _gatePillarMat);
+            pillar.position.set(s * 4.6, 2.6, 0);
+            pillar.userData.sharedGeo = true;
+            group.add(pillar);
+        }
+        const bar = new THREE.Mesh(_geo.gateBar, _gatePillarMat);
+        bar.position.set(0, 5.1, 0);
+        bar.userData.sharedGeo = true;
+        group.add(bar);
+
+        const strip = new THREE.Mesh(_geo.gateStrip, _gateStripDefaultMat);
+        strip.position.set(0, 4.95, 0);
+        strip.userData.sharedGeo = true;
+        group.add(strip);
+        group.userData.strip = strip;
         return group;
     }
 
@@ -2409,6 +2896,41 @@
         } catch {}
     }
 
+    function playPickupChime(combo = 1) {
+        if (!audioCtx) return;
+        try {
+            const o = audioCtx.createOscillator();
+            o.type = 'triangle';
+            const base = Math.min(520 + combo * 45, 1100);
+            o.frequency.setValueAtTime(base, audioCtx.currentTime);
+            o.frequency.exponentialRampToValueAtTime(base * 1.45, audioCtx.currentTime + 0.11);
+            const g = audioCtx.createGain();
+            g.gain.value = 0.08;
+            g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.14);
+            o.connect(g);
+            g.connect(audioCtx.destination);
+            o.start();
+            o.stop(audioCtx.currentTime + 0.14);
+        } catch {}
+    }
+
+    function playBoostChime() {
+        if (!audioCtx) return;
+        try {
+            const o = audioCtx.createOscillator();
+            o.type = 'sawtooth';
+            o.frequency.setValueAtTime(180, audioCtx.currentTime);
+            o.frequency.exponentialRampToValueAtTime(540, audioCtx.currentTime + 0.25);
+            const g = audioCtx.createGain();
+            g.gain.value = 0.07;
+            g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.28);
+            o.connect(g);
+            g.connect(audioCtx.destination);
+            o.start();
+            o.stop(audioCtx.currentTime + 0.28);
+        } catch {}
+    }
+
     // ─── PHYSICS ──────────────────────────────────────────────────────────────
     function fixedUpdate(dt) {
         const v = vehicle;
@@ -2455,11 +2977,16 @@
             if (mobileControl.gear === 1) currentTopSpeed *= 0.33;
             else if (mobileControl.gear === 2) currentTopSpeed *= 0.66;
         }
+        if (nitroTimer > 0) {
+            nitroTimer = Math.max(0, nitroTimer - dt);
+            currentTopSpeed *= 1.35;
+        }
 
-        if (isAccelerating) {
+        if (isAccelerating || nitroTimer > 0) {
+            const boostMul = nitroTimer > 0 ? 1.45 : 1.0;
             const ac = 1.0 - (v.speed / currentTopSpeed) * 0.6;
-            v.vel.x += fwdX * CFG.ACCEL * ac * dt;
-            v.vel.z += fwdZ * CFG.ACCEL * ac * dt;
+            v.vel.x += fwdX * CFG.ACCEL * boostMul * ac * dt;
+            v.vel.z += fwdZ * CFG.ACCEL * boostMul * ac * dt;
         }
         if (isBraking) {
             v.vel.x -= fwdX * CFG.BRAKE * dt;
@@ -2505,6 +3032,48 @@
         v.pos.x += v.vel.x * dt;
         v.pos.z += v.vel.z * dt;
         v.distTravelled += v.speed * dt;
+
+        // Check road interactives (orbs, nitro boost pads, checkpoint gates)
+        const nowInteract = performance.now();
+        for (let k = 0; k < roadInteractives.length; k++) {
+            const item = roadInteractives[k];
+            const dx = v.pos.x - item.x;
+            const dz = v.pos.z - item.z;
+            const d2 = dx * dx + dz * dz;
+            if (item.type === 'orb' && !item.triggered && d2 < 6.2) {
+                item.triggered = true;
+                item.mesh.visible = false;
+                orbCombo = (nowInteract - lastOrbAt < 4000) ? Math.min(orbCombo + 1, 10) : 1;
+                lastOrbAt = nowInteract;
+                const pts = 25 * orbCombo;
+                bonusScore += pts;
+                playPickupChime(orbCombo);
+                showBonusToast(orbCombo > 1 ? `+${pts} ORB x${orbCombo}!` : `+${pts} ORB!`);
+                for (let p = 0; p < 6; p++) {
+                    spawnParticle(
+                        item.x + (Math.random() - 0.5) * 0.6,
+                        0.9,
+                        item.z + (Math.random() - 0.5) * 0.6,
+                        (Math.random() - 0.5) * 4,
+                        2 + Math.random() * 2,
+                        (Math.random() - 0.5) * 4
+                    );
+                }
+            } else if (item.type === 'boost' && d2 < 6.5 && nowInteract - item.triggeredAt > 1200) {
+                item.triggeredAt = nowInteract;
+                nitroTimer = 1.6;
+                bonusScore += 40;
+                playBoostChime();
+                showBonusToast('NITRO BOOST +40!');
+            } else if (item.type === 'gate' && !item.triggered && d2 < 24.0) {
+                item.triggered = true;
+                if (item.strip) item.strip.material = _gateStripHitMat;
+                bonusScore += 100;
+                playPickupChime(5);
+                showBonusToast('CHECKPOINT +100!');
+            }
+        }
+        arcadeScore = Math.round(v.distTravelled) + bonusScore;
 
         // Suspension body roll & pitch + front wheel visual steering angle
         v.bodyRoll += (-steerInput * Math.min(v.speed * 0.015, 0.09) - v.bodyRoll) * 8 * dt;
@@ -2630,6 +3199,15 @@
             }
         }
 
+        // Spin & bob collectible arcade orbs cleanly
+        for (let k = 0; k < roadInteractives.length; k++) {
+            const item = roadInteractives[k];
+            if (item.type === 'orb' && !item.triggered) {
+                item.mesh.rotation.y = time * 2.6;
+                item.mesh.position.y = 0.85 + Math.sin(time * 3.5 + k) * 0.2;
+            }
+        }
+
         _lampGlowMat.opacity = 0.2 + dayNightRatio * 0.8;
         _lampGroundMat.opacity = dayNightRatio * 0.24;
 
@@ -2644,7 +3222,12 @@
         camera.lookAt(_lookGoal);
 
         groundMesh.position.set(v.renderPos.x, -0.02, v.renderPos.z);
-        gridMesh.position.set(v.renderPos.x, -0.01, v.renderPos.z);
+        const gridStep = 500 / 42;
+        gridMesh.position.set(
+            Math.round(v.renderPos.x / gridStep) * gridStep,
+            -0.005,
+            Math.round(v.renderPos.z / gridStep) * gridStep
+        );
 
         worldUpdateTimer += dt;
         if (worldUpdateTimer > 0.25) {
@@ -2693,12 +3276,16 @@
             lastHudUpdateAt = nowMs;
             const speedEl = document.getElementById('hud-speed-val');
             const distEl = document.getElementById('hud-dist-val');
+            const scoreEl = document.getElementById('hud-score-val');
             const fpsEl = document.getElementById('hud-fps-val');
             const driftPill = document.getElementById('hud-drift-pill');
+            const nitroPill = document.getElementById('hud-nitro-pill');
             if (speedEl) speedEl.textContent = String(Math.round(v.speed * 5));
             if (distEl) distEl.textContent = `${Math.round(v.distTravelled)} m`;
+            if (scoreEl) scoreEl.textContent = String(arcadeScore);
             if (fpsEl) fpsEl.textContent = String(currentFps);
             if (driftPill) driftPill.style.display = v.isDrifting ? 'block' : 'none';
+            if (nitroPill) nitroPill.style.display = nitroTimer > 0 ? 'block' : 'none';
         }
     }
 

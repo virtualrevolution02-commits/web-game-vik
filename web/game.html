@@ -244,8 +244,73 @@
       box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
     }
 
-    #car-panel.open {
+    #car-panel.open,
+    #world-panel.open {
       display: block;
+    }
+
+    #world-panel {
+      display: none;
+      margin-top: 6px;
+      width: 230px;
+      background: rgba(13, 17, 23, 0.88);
+      -webkit-backdrop-filter: blur(12px);
+      backdrop-filter: blur(12px);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 12px;
+      padding: 10px 12px;
+      font-size: 12px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+    }
+
+    .world-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+    }
+
+    #hud-bonus-toast {
+      position: fixed;
+      top: 22px;
+      left: 50%;
+      transform: translateX(-50%) translateY(-10px);
+      z-index: 120;
+      padding: 7px 16px;
+      border-radius: 999px;
+      background: rgba(13, 17, 23, 0.86);
+      border: 1px solid rgba(94, 234, 212, 0.55);
+      color: #5eead4;
+      font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+      font-size: 13px;
+      font-weight: 800;
+      letter-spacing: 0.8px;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.2s ease, transform 0.2s ease;
+    }
+
+    #hud-bonus-toast.show {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }
+
+    #hud-nitro-pill {
+      display: none;
+      position: fixed;
+      bottom: 84px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 95;
+      padding: 5px 18px;
+      border-radius: 999px;
+      background: rgba(6, 182, 212, 0.25);
+      border: 1px solid #22d3ee;
+      color: #67e8f9;
+      font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+      font-size: 13px;
+      font-weight: 800;
+      letter-spacing: 3px;
+      pointer-events: none;
     }
 
     .car-style-grid {
@@ -671,9 +736,24 @@
       <button id="car-toggle" class="live-pill" type="button" onclick="toggleCarPanel()">
         Car
       </button>
+      <button id="world-toggle" class="live-pill" type="button" onclick="toggleWorldPanel()">
+        Map
+      </button>
       <button id="leaderboard-toggle" class="live-pill" type="button" onclick="toggleLeaderboard()">
         Top Drivers
       </button>
+    </div>
+    <div id="world-panel">
+      <div class="lb-header">
+        <span>Playable World</span>
+        <span id="world-active-label">Neon City</span>
+      </div>
+      <div class="world-grid">
+        <button class="car-style-btn active" data-world="neon" onclick="selectWorldTheme('neon')">Neon City</button>
+        <button class="car-style-btn" data-world="canyon" onclick="selectWorldTheme('canyon')">Sunset Canyon</button>
+        <button class="car-style-btn" data-world="forest" onclick="selectWorldTheme('forest')">Forest Valley</button>
+        <button class="car-style-btn" data-world="auto" onclick="selectWorldTheme('auto')">Auto Tour</button>
+      </div>
     </div>
     <div id="car-panel">
       <div class="lb-header">
@@ -716,10 +796,16 @@
       <span class="hud-lbl">distance</span>
     </div>
     <div class="hud-metric">
+      <span id="hud-score-val" class="hud-val">0</span>
+      <span class="hud-lbl">score</span>
+    </div>
+    <div class="hud-metric">
       <span id="hud-fps-val" class="hud-val">60</span>
       <span class="hud-lbl">fps</span>
     </div>
   </div>
+  <div id="hud-bonus-toast"></div>
+  <div id="hud-nitro-pill">NITRO BOOST</div>
   <div id="hud-drift-pill">DRIFT</div>
   <div id="hud-controls-hint">WASD / Arrows: Drive · Space: Handbrake · Or Scan QR</div>
 
@@ -764,13 +850,37 @@
     let _lbPollTimer = null;
     function toggleCarPanel() {
       const carPanel = document.getElementById('car-panel');
+      const worldPanel = document.getElementById('world-panel');
       const lbPanel = document.getElementById('leaderboard-panel');
+      if (worldPanel) worldPanel.classList.remove('open');
       if (lbPanel && lbPanel.classList.contains('open')) toggleLeaderboard();
       if (carPanel) carPanel.classList.toggle('open');
     }
 
+    function toggleWorldPanel() {
+      const carPanel = document.getElementById('car-panel');
+      const worldPanel = document.getElementById('world-panel');
+      const lbPanel = document.getElementById('leaderboard-panel');
+      if (carPanel) carPanel.classList.remove('open');
+      if (lbPanel && lbPanel.classList.contains('open')) toggleLeaderboard();
+      if (worldPanel) worldPanel.classList.toggle('open');
+    }
+
+    function selectWorldTheme(theme) {
+      document.querySelectorAll('#world-panel .car-style-btn').forEach(b => {
+        b.classList.toggle('active', b.getAttribute('data-world') === theme);
+      });
+      const lbl = document.getElementById('world-active-label');
+      if (lbl) {
+        lbl.textContent = theme === 'canyon'
+          ? 'Sunset Canyon'
+          : (theme === 'forest' ? 'Forest Valley' : (theme === 'auto' ? 'Auto Tour' : 'Neon City'));
+      }
+      if (window.setWorldTheme) window.setWorldTheme(theme);
+    }
+
     function selectCarStyle(style) {
-      document.querySelectorAll('.car-style-btn').forEach(b => {
+      document.querySelectorAll('#car-panel .car-style-btn').forEach(b => {
         b.classList.toggle('active', b.getAttribute('data-style') === style);
       });
       const lbl = document.getElementById('car-active-label');
@@ -789,7 +899,9 @@
 
     function toggleLeaderboard() {
       const carPanel = document.getElementById('car-panel');
+      const worldPanel = document.getElementById('world-panel');
       if (carPanel) carPanel.classList.remove('open');
+      if (worldPanel) worldPanel.classList.remove('open');
       const panel = document.getElementById('leaderboard-panel');
       if (!panel) return;
       panel.classList.toggle('open');
@@ -915,10 +1027,18 @@
       }
       const savedStyle = localStorage.getItem('vistara_car_style') || 'supercar';
       const savedColor = localStorage.getItem('vistara_car_color') || '#E11D48';
-      document.querySelectorAll('.car-style-btn').forEach(b => b.classList.toggle('active', b.getAttribute('data-style') === savedStyle));
+      const savedWorld = localStorage.getItem('vistara_world_theme') || 'neon';
+      document.querySelectorAll('#car-panel .car-style-btn').forEach(b => b.classList.toggle('active', b.getAttribute('data-style') === savedStyle));
+      document.querySelectorAll('#world-panel .car-style-btn').forEach(b => b.classList.toggle('active', b.getAttribute('data-world') === savedWorld));
       document.querySelectorAll('.car-swatch').forEach(b => b.classList.toggle('active', b.getAttribute('data-color') === savedColor));
       const lbl = document.getElementById('car-active-label');
       if (lbl) lbl.textContent = savedStyle === 'cyber' ? 'Cyber Wedge' : (savedStyle === 'rally' ? 'Drift Rally' : 'GT Supercar');
+      const wLbl = document.getElementById('world-active-label');
+      if (wLbl) {
+        wLbl.textContent = savedWorld === 'canyon'
+          ? 'Sunset Canyon'
+          : (savedWorld === 'forest' ? 'Forest Valley' : (savedWorld === 'auto' ? 'Auto Tour' : 'Neon City'));
+      }
       ['signin-email', 'signin-password'].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.addEventListener('keydown', (e) => { if (e.key === 'Enter') signIn(); });

@@ -64,6 +64,7 @@ async function testVercelAndHTMLContracts() {
     assert.ok(!gameJs.includes('new THREE.PointLight(0xFFEE88'), 'Lampposts must not spawn dynamic PointLights');
     assert.ok(gameJs.includes('handTracking.steerValue = (dy / Math.max(dx, 0.1)) * 15.0;'), 'Two-hand steering up/down should be inverted to match wheel tilt');
     assert.ok(gameJs.includes('buildVehicle') && gameJs.includes('extrudeSideProfile'), 'Sculpted car builder should exist');
+    assert.ok(gameJs.includes('setWorldTheme') && gameJs.includes('createCheckpointGate') && gameJs.includes('createBoostPad'), 'Playable gaming themes and road interactives should exist');
 
     console.log('✓ Vercel config & frontend contract checks passed');
 }
